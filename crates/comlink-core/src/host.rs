@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use comlink_proto::{
-    ChannelId, ClientMsg, ErrorBody, ErrorCode, Reply, Request, RequestId, ServerMsg, SessionId,
-    SessionInfo,
+    ChannelId, ClientMsg, ErrorBody, ErrorCode, PaneId, Reply, Request, RequestId, ServerMsg,
+    SessionId, SessionInfo, SplitDirection,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -72,6 +72,7 @@ enum HostCmd {
     Attach {
         id: StreamId,
         session_id: SessionId,
+        pane_id: Option<PaneId>,
         cols: u16,
         rows: u16,
         events: mpsc::UnboundedSender<SessionEvent>,
@@ -190,10 +191,93 @@ impl HostClient {
         }
     }
 
-    /// Attach to a session and keep it attached across reconnects.
+    fn pane_created(reply: Reply) -> Result<(SessionInfo, PaneId), Error> {
+        match reply {
+            Reply::PaneCreated { session, pane_id } => Ok((session, pane_id)),
+            other => Err(Error::UnexpectedReply(Box::new(other))),
+        }
+    }
+
+    /// Add a window running `command` (`None`: the shell) to a session.
+    /// Returns the session after the change and the new pane.
+    pub async fn create_window(
+        &self,
+        session_id: &str,
+        name: Option<String>,
+        cols: u16,
+        rows: u16,
+        command: Option<Vec<String>>,
+    ) -> Result<(SessionInfo, PaneId), Error> {
+        let req = Request::CreateWindow {
+            session_id: session_id.to_string(),
+            name,
+            cols,
+            rows,
+            command,
+            env: Vec::new(),
+        };
+        Self::pane_created(self.request(req).await?)
+    }
+
+    /// Split a pane. Returns the session after the change and the new pane.
+    pub async fn split_pane(
+        &self,
+        pane_id: &str,
+        direction: SplitDirection,
+        cols: u16,
+        rows: u16,
+        command: Option<Vec<String>>,
+    ) -> Result<(SessionInfo, PaneId), Error> {
+        let req = Request::SplitPane {
+            pane_id: pane_id.to_string(),
+            direction,
+            cols,
+            rows,
+            command,
+            env: Vec::new(),
+        };
+        Self::pane_created(self.request(req).await?)
+    }
+
+    /// Make a pane and its window the active ones of their session.
+    pub async fn select_pane(&self, pane_id: &str) -> Result<(), Error> {
+        let req = Request::SelectPane {
+            pane_id: pane_id.to_string(),
+        };
+        match self.request(req).await? {
+            Reply::PaneSelected => Ok(()),
+            other => Err(Error::UnexpectedReply(Box::new(other))),
+        }
+    }
+
+    /// Kill a pane and remove it. Resolves once it has exited.
+    pub async fn kill_pane(&self, pane_id: &str) -> Result<(), Error> {
+        let req = Request::KillPane {
+            pane_id: pane_id.to_string(),
+        };
+        match self.request(req).await? {
+            Reply::PaneKilled => Ok(()),
+            other => Err(Error::UnexpectedReply(Box::new(other))),
+        }
+    }
+
+    /// Attach to a session's active pane and keep it attached across
+    /// reconnects (to the same pane, even if another becomes active).
     pub fn attach(
         &self,
         session_id: impl Into<SessionId>,
+        cols: u16,
+        rows: u16,
+        mode: TerminalMode,
+    ) -> (SessionStream, mpsc::UnboundedReceiver<SessionEvent>) {
+        self.attach_pane(session_id, None, cols, rows, mode)
+    }
+
+    /// Attach to pane `pane_id` of a session (`None`: its active pane).
+    pub fn attach_pane(
+        &self,
+        session_id: impl Into<SessionId>,
+        pane_id: Option<PaneId>,
         cols: u16,
         rows: u16,
         mode: TerminalMode,
@@ -207,6 +291,7 @@ impl HostClient {
         let attach = HostCmd::Attach {
             id,
             session_id: session_id.into(),
+            pane_id,
             cols,
             rows,
             events: ev_tx.clone(),
@@ -251,8 +336,8 @@ impl Drop for StreamInner {
     }
 }
 
-/// One attached session. Cheap to clone; dropping the last clone detaches
-/// (the session keeps running on the agent).
+/// One attached pane. Cheap to clone; dropping the last clone detaches
+/// (the pane keeps running on the agent).
 #[derive(Clone)]
 pub struct SessionStream {
     inner: Arc<StreamInner>,
@@ -395,6 +480,8 @@ enum Pending {
 
 struct Stream {
     session_id: SessionId,
+    /// Set by the first attach, so a reconnect gets the same pane.
+    pane_id: Option<PaneId>,
     cols: u16,
     rows: u16,
     events: mpsc::UnboundedSender<SessionEvent>,
@@ -423,7 +510,9 @@ enum StreamEnd {
 fn classify(e: ErrorBody) -> StreamEnd {
     use ErrorCode::*;
     match e.code {
-        SessionNotFound | VersionMismatch | HandshakeRequired => StreamEnd::Fatal(e.to_string()),
+        SessionNotFound | PaneNotFound | VersionMismatch | HandshakeRequired => {
+            StreamEnd::Fatal(e.to_string())
+        }
         SessionExited => StreamEnd::Exited(None),
         _ => StreamEnd::Retry(e.into()),
     }
@@ -565,6 +654,7 @@ impl HostTask {
         };
         let body = Request::Attach {
             session_id: s.session_id.clone(),
+            pane_id: s.pane_id.clone(),
             last_offset: s.tracker.offset(),
             cols: s.cols,
             rows: s.rows,
@@ -673,6 +763,7 @@ impl HostTask {
             HostCmd::Attach {
                 id,
                 session_id,
+                pane_id,
                 cols,
                 rows,
                 events,
@@ -682,6 +773,7 @@ impl HostTask {
                     id,
                     Stream {
                         session_id,
+                        pane_id,
                         cols,
                         rows,
                         events,
@@ -847,7 +939,7 @@ impl HostTask {
                 let _ = tx.send(result.map_err(Error::from));
             }
             Some(Pending::Attach(sid)) => match result {
-                Ok(Reply::Attached { ch, mode }) => {
+                Ok(Reply::Attached { ch, pane_id, mode }) => {
                     let max = self
                         .link()
                         .map_or(usize::MAX, |l| (l.info.limits.max_input as usize).max(1));
@@ -857,6 +949,7 @@ impl HostTask {
                         return;
                     };
                     s.ch = Some(ch);
+                    s.pane_id = Some(pane_id);
                     self.channels.insert(ch, sid);
                     s.emit(SessionEvent::Connected { mode });
                     let typed = s.pending_input.take();

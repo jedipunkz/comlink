@@ -1,7 +1,7 @@
-//! Output history of one session, independent of how the bytes are produced
+//! Output history of one pane, independent of how the bytes are produced
 //! (DESIGN.md §5.1–§5.3).
 //!
-//! `SessionCore` owns the ring buffer and the server-side terminal model and
+//! `PaneCore` owns the ring buffer and the server-side terminal model and
 //! decides how a client at a given offset is brought up to date. It does no
 //! I/O and holds no locks; the session actor owns it exclusively.
 
@@ -9,7 +9,7 @@ use bytes::Bytes;
 use comlink_proto::{ResumeMode, Snapshot};
 
 use crate::ring::RingBuffer;
-use crate::term::TermModel;
+use crate::term::{ResumeRequest, TermModel};
 
 /// Initial data for a client that attaches or resyncs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,7 +41,7 @@ impl Resume {
 /// scrollback) without holding up the other tasks queued on this tokio
 /// worker thread (#10). On a current-thread runtime, which cannot hand its
 /// tasks to another thread, `f` simply runs.
-fn cpu_bound<R>(f: impl FnOnce() -> R) -> R {
+pub(crate) fn cpu_bound<R>(f: impl FnOnce() -> R) -> R {
     use tokio::runtime::{Handle, RuntimeFlavor};
     match Handle::try_current() {
         Ok(h) if h.runtime_flavor() == RuntimeFlavor::MultiThread => tokio::task::block_in_place(f),
@@ -49,17 +49,60 @@ fn cpu_bound<R>(f: impl FnOnce() -> R) -> R {
     }
 }
 
-pub struct SessionCore {
+pub struct PaneCore {
     ring: RingBuffer,
     term: TermModel,
 }
 
-impl SessionCore {
+/// How a [`PaneCore`] starts.
+#[derive(Debug, Clone, Default)]
+pub struct CoreInit {
+    /// Offset of the first byte (DESIGN.md §5.1).
+    pub base: u64,
+    /// Token that resume registrations must carry (DESIGN.md §5.7).
+    pub token: Option<String>,
+    /// Saved snapshot data to show before any output (DESIGN.md §5.6.3).
+    pub screen: Option<Vec<u8>>,
+}
+
+impl PaneCore {
     pub fn new(cols: u16, rows: u16, scrollback_bytes: usize, snapshot_lines: usize) -> Self {
-        Self {
-            ring: RingBuffer::new(scrollback_bytes),
-            term: TermModel::new(cols.max(1), rows.max(1), snapshot_lines),
+        Self::with_init(
+            cols,
+            rows,
+            scrollback_bytes,
+            snapshot_lines,
+            CoreInit::default(),
+        )
+    }
+
+    pub fn with_init(
+        cols: u16,
+        rows: u16,
+        scrollback_bytes: usize,
+        snapshot_lines: usize,
+        init: CoreInit,
+    ) -> Self {
+        let mut term = TermModel::new(cols.max(1), rows.max(1), snapshot_lines, init.token);
+        if let Some(screen) = init.screen {
+            term.process(&screen);
         }
+        Self {
+            ring: RingBuffer::starting_at(scrollback_bytes, init.base),
+            term,
+        }
+    }
+
+    /// The current screen and scrollback, for saving.
+    pub fn snapshot(&mut self) -> Snapshot {
+        let end = self.ring.end();
+        cpu_bound(|| self.term.snapshot(end))
+    }
+
+    /// The last resume registration seen in the output since the previous
+    /// call.
+    pub fn take_resume(&mut self) -> Option<ResumeRequest> {
+        self.term.take_resume()
     }
 
     /// Offset one past the newest byte.
@@ -113,7 +156,7 @@ mod tests {
     use super::*;
 
     fn snapshot_resume() -> Resume {
-        let mut core = SessionCore::new(80, 24, 1024, 100);
+        let mut core = PaneCore::new(80, 24, 1024, 100);
         core.push(b"hello");
         core.resume(None, usize::MAX)
     }
@@ -152,7 +195,7 @@ mod tests {
 
     #[test]
     fn push_returns_offsets() {
-        let mut c = SessionCore::new(10, 3, 100, 10);
+        let mut c = PaneCore::new(10, 3, 100, 10);
         assert_eq!(c.push(b"abc"), 0);
         assert_eq!(c.push(b"de"), 3);
         assert_eq!(c.end(), 5);
@@ -160,7 +203,7 @@ mod tests {
 
     #[test]
     fn resume_incremental_when_retained() {
-        let mut c = SessionCore::new(10, 3, 100, 10);
+        let mut c = PaneCore::new(10, 3, 100, 10);
         c.push(b"hello world");
         let r = c.resume(Some(6), usize::MAX);
         assert_eq!(
@@ -179,7 +222,7 @@ mod tests {
 
     #[test]
     fn resume_snapshot_when_unknown_dropped_or_too_far() {
-        let mut c = SessionCore::new(10, 3, 4, 10);
+        let mut c = PaneCore::new(10, 3, 4, 10);
         c.push(b"abcdefgh");
         // No offset: fresh client.
         assert_eq!(c.resume(None, usize::MAX).mode(), ResumeMode::Snapshot);
@@ -197,8 +240,33 @@ mod tests {
     }
 
     #[test]
+    fn restored_core_shows_the_saved_screen_and_starts_at_base() {
+        let mut old = PaneCore::new(20, 5, 1024, 10);
+        old.push(b"before restart");
+        let saved = old.snapshot().data;
+        let mut c = PaneCore::with_init(
+            20,
+            5,
+            1024,
+            10,
+            CoreInit {
+                base: 1000,
+                token: None,
+                screen: Some(saved),
+            },
+        );
+        assert_eq!(c.end(), 1000);
+        assert_eq!(c.push(b"!"), 1000);
+        let snap = c.snapshot();
+        assert_eq!(snap.offset, 1001);
+        assert!(String::from_utf8_lossy(&snap.data).contains("before restart!"));
+        // Offsets of the earlier stream are not replayed.
+        assert_eq!(c.resume(Some(14), usize::MAX).mode(), ResumeMode::Snapshot);
+    }
+
+    #[test]
     fn resize_reports_change() {
-        let mut c = SessionCore::new(10, 3, 100, 10);
+        let mut c = PaneCore::new(10, 3, 100, 10);
         assert!(!c.resize(10, 3));
         assert!(c.resize(20, 5));
         assert_eq!(c.size(), (20, 5));

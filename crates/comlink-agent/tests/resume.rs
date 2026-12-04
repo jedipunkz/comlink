@@ -24,7 +24,7 @@ async fn start_agent(scrollback_bytes: usize) -> Agent {
         shell: PathBuf::from("/bin/sh"),
         scrollback_bytes,
         snapshot_scrollback_lines: 100,
-        max_sessions: 4,
+        max_panes: 4,
     }));
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("daemon.sock");
@@ -141,12 +141,13 @@ async fn session_survives_reconnect_and_client_restart() {
 async fn attach(c: &mut Connection, id: &str, last_offset: Option<u64>) -> (u32, ResumeMode) {
     let req = Request::Attach {
         session_id: id.to_string(),
+        pane_id: None,
         last_offset,
         cols: 80,
         rows: 24,
     };
     match c.request(req).await.unwrap() {
-        Reply::Attached { ch, mode } => (ch, mode),
+        Reply::Attached { ch, mode, .. } => (ch, mode),
         other => panic!("unexpected {other:?}"),
     }
 }
@@ -202,6 +203,7 @@ async fn responses_carry_request_ids_and_errors() {
         id: 41,
         body: Request::Attach {
             session_id: "nope".into(),
+            pane_id: None,
             last_offset: None,
             cols: 80,
             rows: 24,

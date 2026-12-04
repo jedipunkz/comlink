@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::bail;
 use clap::{Args, Parser, Subcommand};
-use comlink_agent::{RuntimeDir, SessionConfig, bridge, daemon};
+use comlink_agent::{RuntimeDir, SessionConfig, bridge, daemon, resume};
 use tracing_subscriber::EnvFilter;
 
 /// comlink agent: persistent terminal sessions for remote clients.
@@ -22,6 +22,17 @@ enum Cmd {
     Bridge {
         #[arg(long)]
         runtime_dir: Option<PathBuf>,
+    },
+    /// Run a program and have it started again with --resume (or the same
+    /// command line) when comlink restores the pane after a restart.
+    ResumeExec {
+        /// Shell command line to run on restore. Default: the program and
+        /// its arguments.
+        #[arg(long)]
+        resume: Option<String>,
+        /// Program and arguments.
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
     },
 }
 
@@ -49,9 +60,13 @@ struct DaemonArgs {
     #[arg(long, default_value_t = 2000)]
     snapshot_scrollback_lines: usize,
 
-    /// Maximum number of sessions (running + exited).
-    #[arg(long, default_value_t = 32)]
-    max_sessions: usize,
+    /// Maximum number of panes over all sessions (running + exited).
+    #[arg(long, default_value_t = 64)]
+    max_panes: usize,
+
+    /// Do not save sessions, and do not restore saved ones at start.
+    #[arg(long)]
+    no_restore: bool,
 }
 
 #[tokio::main]
@@ -64,8 +79,8 @@ async fn main() -> anyhow::Result<()> {
                     EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
                 )
                 .init();
-            if args.scrollback_bytes == 0 || args.max_sessions == 0 {
-                bail!("--scrollback-bytes and --max-sessions must be > 0");
+            if args.scrollback_bytes == 0 || args.max_panes == 0 {
+                bail!("--scrollback-bytes and --max-panes must be > 0");
             }
             let shell = args
                 .shell
@@ -75,12 +90,13 @@ async fn main() -> anyhow::Result<()> {
                 shell,
                 scrollback_bytes: args.scrollback_bytes,
                 snapshot_scrollback_lines: args.snapshot_scrollback_lines,
-                max_sessions: args.max_sessions,
+                max_panes: args.max_panes,
             };
             daemon::run_with_watchdog(
                 RuntimeDir::resolve(args.runtime_dir)?,
                 cfg,
                 std::time::Duration::from_millis(args.watchdog_ms.max(100)),
+                !args.no_restore,
             )
             .await
         }
@@ -99,6 +115,11 @@ async fn main() -> anyhow::Result<()> {
             // tokio's stdin reader thread may still be blocked in read(2);
             // exit without waiting for it.
             std::process::exit(if result.is_ok() { 0 } else { 1 });
+        }
+        Cmd::ResumeExec { resume, command } => {
+            let err = resume::exec(resume, &command);
+            eprintln!("comlink-agent resume-exec: {err:#}");
+            std::process::exit(127);
         }
     }
 }

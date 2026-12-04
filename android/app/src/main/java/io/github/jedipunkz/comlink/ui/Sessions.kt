@@ -139,6 +139,8 @@ fun SessionsScreen(app: ComlinkApp, hostId: String, onOpen: (String) -> Unit, on
                             Text(
                                 buildString {
                                     append("${s.cols}×${s.rows}")
+                                    val panes = s.windows.sumOf { it.panes.size }
+                                    if (panes > 1) append(" · ${s.windows.size} windows, $panes panes")
                                     if (s.attachedClients > 0u) append(" · ${s.attachedClients} attached")
                                     if (s.exited) append(" · exited ${s.exitCode ?: ""}")
                                 },

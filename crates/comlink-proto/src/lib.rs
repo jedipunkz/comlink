@@ -13,11 +13,18 @@ pub mod paths;
 /// Protocol version. Bumped on any incompatible change to the messages below.
 ///
 /// Version 2 adds request ids, per-connection channel handles and
-/// capability negotiation (DESIGN.md §6.3).
-pub const PROTOCOL_VERSION: u32 = 2;
+/// capability negotiation (DESIGN.md §6.3). Version 3 adds windows and
+/// panes.
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Opaque session identifier assigned by the agent.
 pub type SessionId = String;
+
+/// Window identifier, unique within the agent.
+pub type WindowId = String;
+
+/// Pane identifier, unique within the agent. A pane is one PTY.
+pub type PaneId = String;
 
 /// Request id chosen by the client; echoed in the matching [`ServerMsg::Response`].
 pub type RequestId = u32;
@@ -77,28 +84,72 @@ pub enum Request {
         command: Option<Vec<String>>,
         env: Vec<(String, String)>,
     },
-    /// Attach to a session, resuming after `last_offset` if given.
+    /// Add a window with one pane to a session.
+    /// → [`Reply::PaneCreated`]
+    CreateWindow {
+        session_id: SessionId,
+        name: Option<String>,
+        cols: u16,
+        rows: u16,
+        command: Option<Vec<String>>,
+        env: Vec<(String, String)>,
+    },
+    /// Split a pane; the new pane goes right of or below it.
+    /// → [`Reply::PaneCreated`]
+    SplitPane {
+        pane_id: PaneId,
+        direction: SplitDirection,
+        cols: u16,
+        rows: u16,
+        command: Option<Vec<String>>,
+        env: Vec<(String, String)>,
+    },
+    /// Make a pane and its window the active ones of their session.
+    /// → [`Reply::PaneSelected`]
+    SelectPane { pane_id: PaneId },
+    /// Attach to a pane (`None`: the session's active pane), resuming
+    /// after `last_offset` if given.
     /// → [`Reply::Attached`], followed on the new channel by `Output`
     /// (incremental) or `Snapshot`, then live `Output`.
     Attach {
         session_id: SessionId,
+        pane_id: Option<PaneId>,
         last_offset: Option<u64>,
         cols: u16,
         rows: u16,
     },
     /// → [`Reply::Detached`]
     Detach { ch: ChannelId },
-    /// Terminate a running session, or remove an exited one.
-    /// → [`Reply::SessionKilled`] once the session has exited.
+    /// Terminate a pane's processes and remove it. Removing the last pane
+    /// of a window removes the window, and the last window the session.
+    /// → [`Reply::PaneKilled`] once the pane has exited.
+    KillPane { pane_id: PaneId },
+    /// Terminate every pane of a session, or remove an exited one.
+    /// → [`Reply::SessionKilled`] once all panes have exited.
     KillSession { session_id: SessionId },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reply {
-    SessionList { sessions: Vec<SessionInfo> },
-    SessionCreated { session: SessionInfo },
-    Attached { ch: ChannelId, mode: ResumeMode },
+    SessionList {
+        sessions: Vec<SessionInfo>,
+    },
+    SessionCreated {
+        session: SessionInfo,
+    },
+    /// The session after the change, and the new pane.
+    PaneCreated {
+        session: SessionInfo,
+        pane_id: PaneId,
+    },
+    PaneSelected,
+    Attached {
+        ch: ChannelId,
+        pane_id: PaneId,
+        mode: ResumeMode,
+    },
     Detached,
+    PaneKilled,
     SessionKilled,
 }
 
@@ -131,7 +182,7 @@ pub enum ServerMsg {
         offset: u64,
         bytes: Bytes,
     },
-    /// The session's process exited. Last message of the channel.
+    /// The pane's process exited. Last message of the channel.
     Exited {
         ch: ChannelId,
         exit_code: Option<u32>,
@@ -212,13 +263,137 @@ pub struct SessionInfo {
     pub name: Option<String>,
     /// Unix time in seconds.
     pub created_at: u64,
-    /// Unix time in seconds of the last input or output.
+    /// Unix time in seconds of the last input or output in any pane.
     pub last_active: u64,
+    /// Size of the active pane.
+    pub cols: u16,
+    pub rows: u16,
+    /// Clients attached to any pane.
+    pub attached_clients: u32,
+    /// `Some` once every pane has exited; the exit of the last one.
+    pub exited: Option<ExitInfo>,
+    pub windows: Vec<WindowInfo>,
+    pub panes: Vec<PaneInfo>,
+    pub active_window: WindowId,
+}
+
+impl SessionInfo {
+    pub fn window(&self, id: &str) -> Option<&WindowInfo> {
+        self.windows.iter().find(|w| w.id == id)
+    }
+
+    pub fn pane(&self, id: &str) -> Option<&PaneInfo> {
+        self.panes.iter().find(|p| p.id == id)
+    }
+
+    /// The pane a client gets when it attaches without naming one.
+    pub fn active_pane(&self) -> Option<&PaneId> {
+        self.window(&self.active_window).map(|w| &w.active_pane)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowInfo {
+    pub id: WindowId,
+    pub name: Option<String>,
+    pub layout: Layout,
+    pub active_pane: PaneId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneInfo {
+    pub id: PaneId,
+    pub window_id: WindowId,
     pub cols: u16,
     pub rows: u16,
     pub attached_clients: u32,
-    /// `Some` once the session's process has exited.
+    /// Unix time in seconds of the last input or output.
+    pub last_active: u64,
+    /// `Some` once the pane's process has exited.
     pub exited: Option<ExitInfo>,
+}
+
+/// Where a new pane goes relative to the one that is split.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SplitDirection {
+    /// Side by side; the new pane on the right.
+    Right,
+    /// Stacked; the new pane below.
+    Down,
+}
+
+/// Arrangement of a window's panes. Children of a split share its space
+/// equally.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Layout {
+    Pane(PaneId),
+    Split {
+        direction: SplitDirection,
+        children: Vec<Layout>,
+    },
+}
+
+impl Layout {
+    /// Pane IDs in reading order.
+    pub fn panes(&self) -> Vec<&PaneId> {
+        match self {
+            Layout::Pane(id) => vec![id],
+            Layout::Split { children, .. } => children.iter().flat_map(Layout::panes).collect(),
+        }
+    }
+
+    /// Put `new` next to `target` in `direction`. Joins the enclosing split
+    /// if it has the same direction. Returns `false` if `target` is not in
+    /// the layout.
+    pub fn split(&mut self, target: &str, direction: SplitDirection, new: PaneId) -> bool {
+        match self {
+            Layout::Pane(id) if id == target => {
+                let old = std::mem::replace(self, Layout::Pane(String::new()));
+                *self = Layout::Split {
+                    direction,
+                    children: vec![old, Layout::Pane(new)],
+                };
+                true
+            }
+            Layout::Pane(_) => false,
+            Layout::Split {
+                direction: d,
+                children,
+            } => {
+                let same = *d == direction;
+                for i in 0..children.len() {
+                    if same && matches!(&children[i], Layout::Pane(id) if id == target) {
+                        children.insert(i + 1, Layout::Pane(new));
+                        return true;
+                    }
+                    if children[i].split(target, direction, new.clone()) {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /// Remove pane `target`. A split left with one child is replaced by
+    /// that child. Returns `false` if the layout is now empty (it was only
+    /// `target`).
+    pub fn remove(&mut self, target: &str) -> bool {
+        match self {
+            Layout::Pane(id) => id != target,
+            Layout::Split { children, .. } => {
+                children.retain_mut(|c| c.remove(target));
+                match children.len() {
+                    0 => false,
+                    1 => {
+                        *self = children.pop().expect("one child");
+                        true
+                    }
+                    _ => true,
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,8 +406,9 @@ pub enum ErrorCode {
     VersionMismatch,
     HandshakeRequired,
     SessionNotFound,
+    PaneNotFound,
     SessionExited,
-    TooManySessions,
+    TooManyPanes,
     SpawnFailed,
     InvalidRequest,
     Internal,
@@ -293,9 +469,21 @@ mod tests {
             id: u32::MAX,
             body: Request::Attach {
                 session_id: "1".into(),
+                pane_id: Some("3".into()),
                 last_offset: Some(u64::MAX),
                 cols: 1,
                 rows: 1,
+            },
+        });
+        roundtrip_client(ClientMsg::Request {
+            id: 8,
+            body: Request::SplitPane {
+                pane_id: "3".into(),
+                direction: SplitDirection::Down,
+                cols: 80,
+                rows: 12,
+                command: None,
+                env: vec![],
             },
         });
         roundtrip_client(ClientMsg::Input {
@@ -338,6 +526,25 @@ mod tests {
                     rows: 24,
                     attached_clients: 0,
                     exited: Some(ExitInfo { exit_code: Some(0) }),
+                    windows: vec![WindowInfo {
+                        id: "1".into(),
+                        name: Some("w".into()),
+                        layout: Layout::Split {
+                            direction: SplitDirection::Right,
+                            children: vec![Layout::Pane("1".into()), Layout::Pane("2".into())],
+                        },
+                        active_pane: "2".into(),
+                    }],
+                    panes: vec![PaneInfo {
+                        id: "1".into(),
+                        window_id: "1".into(),
+                        cols: 40,
+                        rows: 24,
+                        attached_clients: 1,
+                        last_active: 2,
+                        exited: None,
+                    }],
+                    active_window: "1".into(),
                 }],
             }),
         });
@@ -369,6 +576,44 @@ mod tests {
             postcard::to_stdvec(&Bytes::from(data.clone())).unwrap(),
             postcard::to_stdvec(&data).unwrap()
         );
+    }
+
+    fn pane(id: &str) -> Layout {
+        Layout::Pane(id.into())
+    }
+
+    #[test]
+    fn layout_split_and_remove() {
+        let mut l = pane("1");
+        assert!(l.split("1", SplitDirection::Right, "2".into()));
+        // Same direction joins the existing split, after the target.
+        assert!(l.split("1", SplitDirection::Right, "3".into()));
+        assert_eq!(l.panes(), ["1", "3", "2"]);
+        // Other direction nests.
+        assert!(l.split("3", SplitDirection::Down, "4".into()));
+        assert_eq!(
+            l,
+            Layout::Split {
+                direction: SplitDirection::Right,
+                children: vec![
+                    pane("1"),
+                    Layout::Split {
+                        direction: SplitDirection::Down,
+                        children: vec![pane("3"), pane("4")],
+                    },
+                    pane("2"),
+                ],
+            }
+        );
+        assert!(!l.split("9", SplitDirection::Down, "5".into()));
+        // A split left with one child collapses into it.
+        assert!(l.remove("4"));
+        assert_eq!(l.panes(), ["1", "3", "2"]);
+        assert!(matches!(&l, Layout::Split { children, .. } if children[1] == pane("3")));
+        assert!(l.remove("1") && l.remove("2"));
+        assert_eq!(l, pane("3"));
+        assert!(l.remove("9"));
+        assert!(!l.remove("3"));
     }
 
     #[test]

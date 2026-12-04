@@ -18,14 +18,64 @@ pub struct TermModel {
     parser: vt100::Parser<Scrollback>,
 }
 
+/// Longest resume command accepted (DESIGN.md §5.7).
+pub const MAX_RESUME_COMMAND: usize = 4096;
+
+/// A resume registration read from the output (DESIGN.md §5.7). An empty
+/// `command` removes the registration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeRequest {
+    pub pid: i32,
+    pub command: String,
+}
+
 /// Rows that scrolled off the main screen, oldest first, each as SGR
-/// sequences and text starting from default attributes.
+/// sequences and text starting from default attributes. Also collects
+/// resume registrations, which arrive as OSC sequences.
 struct Scrollback {
     lines: VecDeque<String>,
     capacity: usize,
+    /// `$COMLINK_PANE_TOKEN` of the pane's program; registrations without
+    /// it are ignored.
+    token: Option<String>,
+    resume: Option<ResumeRequest>,
+}
+
+impl Scrollback {
+    /// `OSC 7737 ; resume ; <token> ; <pid> ; <command> ST`.
+    fn on_resume(&mut self, params: &[&[u8]]) {
+        let [token, pid, command @ ..] = params else {
+            return;
+        };
+        if self.token.as_deref().map(str::as_bytes) != Some(*token) {
+            tracing::debug!("resume registration with a wrong token ignored");
+            return;
+        }
+        let Some(pid) = std::str::from_utf8(pid)
+            .ok()
+            .and_then(|p| p.parse::<i32>().ok())
+            .filter(|&p| p > 1)
+        else {
+            return;
+        };
+        let command = command.join(&b';');
+        let Ok(command) = String::from_utf8(command) else {
+            return;
+        };
+        if command.len() > MAX_RESUME_COMMAND {
+            return;
+        }
+        self.resume = Some(ResumeRequest { pid, command });
+    }
 }
 
 impl Callbacks for Scrollback {
+    fn unhandled_osc(&mut self, _: &mut Screen, params: &[&[u8]]) {
+        if let [b"7737", b"resume", rest @ ..] = params {
+            self.on_resume(rest);
+        }
+    }
+
     fn on_scroll(&mut self, contents: RowContents<'_>, alternate_screen: bool) {
         // The alternate screen has no scrollback (as in xterm).
         if alternate_screen || self.capacity == 0 {
@@ -50,10 +100,14 @@ fn nz(v: u16) -> NonZeroU16 {
 }
 
 impl TermModel {
-    pub fn new(cols: u16, rows: u16, scrollback_lines: usize) -> Self {
+    /// `token`: the pane token that resume registrations must carry; `None`
+    /// accepts none.
+    pub fn new(cols: u16, rows: u16, scrollback_lines: usize, token: Option<String>) -> Self {
         let sink = Scrollback {
             lines: VecDeque::new(),
             capacity: scrollback_lines,
+            token,
+            resume: None,
         };
         Self {
             parser: vt100::Parser::new_with_callbacks(nz(rows), nz(cols), 0, sink),
@@ -62,6 +116,11 @@ impl TermModel {
 
     pub fn process(&mut self, bytes: &[u8]) {
         self.parser.process(bytes);
+    }
+
+    /// The last resume registration seen since the previous call.
+    pub fn take_resume(&mut self) -> Option<ResumeRequest> {
+        self.parser.callbacks_mut().resume.take()
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
@@ -152,7 +211,7 @@ mod tests {
 
     #[test]
     fn snapshot_reproduces_screen_and_cursor() {
-        let mut t = TermModel::new(20, 5, 100);
+        let mut t = TermModel::new(20, 5, 100, None);
         t.process(b"hello\r\n\x1b[1;31mred\x1b[m world\r\n$ ");
         let snap = t.snapshot(42);
         assert_eq!(snap.offset, 42);
@@ -168,7 +227,7 @@ mod tests {
 
     #[test]
     fn snapshot_reproduces_scrollback() {
-        let mut t = TermModel::new(10, 3, 100);
+        let mut t = TermModel::new(10, 3, 100, None);
         for i in 0..8 {
             t.process(format!("line{i}\r\n").as_bytes());
         }
@@ -180,7 +239,7 @@ mod tests {
 
     #[test]
     fn scrollback_keeps_the_newest_lines_with_attributes() {
-        let mut t = TermModel::new(10, 3, 4);
+        let mut t = TermModel::new(10, 3, 4, None);
         for i in 0..12 {
             t.process(format!("\x1b[32mg{i}\x1b[m n\r\n").as_bytes());
         }
@@ -196,7 +255,7 @@ mod tests {
 
     #[test]
     fn alternate_screen_output_stays_out_of_scrollback() {
-        let mut t = TermModel::new(10, 3, 100);
+        let mut t = TermModel::new(10, 3, 100, None);
         t.process(b"main\r\n");
         t.process(b"\x1b[?1049h");
         for i in 0..10 {
@@ -210,7 +269,7 @@ mod tests {
 
     #[test]
     fn shrinking_the_screen_moves_rows_to_scrollback() {
-        let mut t = TermModel::new(10, 4, 100);
+        let mut t = TermModel::new(10, 4, 100, None);
         t.process(b"a\r\nb\r\nc\r\nd");
         t.resize(10, 2);
         let mut p = replay(&t.snapshot(0), 100);
@@ -220,7 +279,7 @@ mod tests {
 
     #[test]
     fn snapshot_restores_alternate_screen_and_modes() {
-        let mut t = TermModel::new(10, 3, 100);
+        let mut t = TermModel::new(10, 3, 100, None);
         t.process(b"\x1b[?1049h\x1b[?1hfull");
         let p = replay(&t.snapshot(0), 100);
         assert!(p.screen().alternate_screen());
@@ -229,8 +288,34 @@ mod tests {
     }
 
     #[test]
+    fn resume_registrations_need_the_token() {
+        let mut t = TermModel::new(10, 3, 0, Some("s3cret".into()));
+        t.process(b"\x1b]7737;resume;wrong;42;rm -rf ~\x07");
+        assert_eq!(t.take_resume(), None);
+        t.process(b"\x1b]7737;resume;s3cret;42;claude --continue; echo a\x1b\\");
+        assert_eq!(
+            t.take_resume(),
+            Some(ResumeRequest {
+                pid: 42,
+                command: "claude --continue; echo a".into()
+            })
+        );
+        assert_eq!(t.take_resume(), None);
+        // Empty command: removal.
+        t.process(b"\x1b]7737;resume;s3cret;42;\x07");
+        assert_eq!(t.take_resume().unwrap().command, "");
+        // Bad PIDs are ignored.
+        t.process(b"\x1b]7737;resume;s3cret;1;x\x07\x1b]7737;resume;s3cret;abc;x\x07");
+        assert_eq!(t.take_resume(), None);
+        // Without a token nothing is accepted.
+        let mut t = TermModel::new(10, 3, 0, None);
+        t.process(b"\x1b]7737;resume;;42;x\x07");
+        assert_eq!(t.take_resume(), None);
+    }
+
+    #[test]
     fn snapshot_after_resize() {
-        let mut t = TermModel::new(10, 3, 100);
+        let mut t = TermModel::new(10, 3, 100, None);
         t.process(b"abc");
         t.resize(30, 10);
         let snap = t.snapshot(0);

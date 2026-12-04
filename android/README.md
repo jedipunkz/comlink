@@ -34,3 +34,6 @@ crypto are too slow on a phone). ABIs: `arm64-v8a`, `x86_64`.
 3. Add it to `~/.ssh/authorized_keys` on the server.
 4. Add a host (hostname, SSH port, user). Confirm the host key fingerprint on
    first connect.
+5. Open a session. The `⋮` menu adds a window or splits the current pane;
+   the bar above the terminal switches between panes (one is shown at a
+   time) and makes the chosen one the session's active pane.

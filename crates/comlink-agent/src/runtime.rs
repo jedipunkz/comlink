@@ -198,6 +198,11 @@ impl OpenDir {
         })
     }
 
+    /// The saved-state directory `state` inside this one (DESIGN.md §5.6).
+    pub fn state(&self) -> anyhow::Result<crate::state::StateDir> {
+        crate::state::StateDir::open(&self.fd)
+    }
+
     /// Open the daemon log for appending.
     pub fn open_log(&self) -> anyhow::Result<File> {
         self.open_at(
