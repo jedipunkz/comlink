@@ -90,7 +90,7 @@ comlink/
 │   ├── comlink-agent/      # one binary: daemon, holder, bridge subcommands
 │   ├── comlink-core/       # client core: SSH, connection, resume, VT, activity
 │   ├── comlink-cli/        # desktop client for testing
-│   └── comlink-ffi/        # UniFFI bindings for comlink-core (planned)
+│   └── comlink-ffi/        # UniFFI bindings for comlink-core
 ├── android/                # Gradle project (Kotlin, Compose) (planned)
 └── DESIGN.md
 ```
@@ -165,6 +165,7 @@ SessionStream┘                 ├─ requests: id → waiting caller
 ### 4.4 Android App
 
 - Jetpack Compose UI; terminal grid drawn on a `Canvas` with a monospace font.
+- Talks to `comlink-core` through `comlink-ffi` (UniFFI, Kotlin bindings): `ComlinkHost` (one connection per host, suspend functions for requests) and `ComlinkSession` (input, resize, scrollback view). The session reports `ScreenChanged` once; the UI then pulls the changed rows with `take_frame()` as runs of equally styled cells, so a burst of output costs one callback and one redraw per frame.
 - Custom `InputConnection` for the soft keyboard; extra key row (Esc, Ctrl, Alt, Tab, arrows, `|`, `~`, `/`).
 - Hardware keyboard support.
 - Screens: host list, session list per host (with activity state), terminal view, settings.

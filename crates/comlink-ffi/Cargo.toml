@@ -1,0 +1,33 @@
+[package]
+name = "comlink-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "UniFFI bindings of comlink-core for the Android app"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+name = "comlink_ffi"
+
+[[bin]]
+# Generates the Kotlin bindings: see android/README.md.
+name = "uniffi-bindgen"
+required-features = ["bindgen"]
+
+[features]
+bindgen = ["uniffi/cli"]
+
+[dependencies]
+comlink-core = { version = "0.1.0", path = "../comlink-core" }
+ring = "0.17.14"
+russh = { version = "0.65.4", default-features = false, features = ["ring", "flate2", "rsa"] }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time"] }
+uniffi = "0.33.0"
+vt100 = "0.18.1"
+
+[dev-dependencies]
+comlink-agent = { path = "../comlink-agent" }
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["full"] }
