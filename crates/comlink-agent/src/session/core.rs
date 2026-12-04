@@ -37,6 +37,18 @@ impl Resume {
     }
 }
 
+/// Run CPU-bound `f` (a snapshot takes tens of milliseconds with a full
+/// scrollback) without holding up the other tasks queued on this tokio
+/// worker thread (#10). On a current-thread runtime, which cannot hand its
+/// tasks to another thread, `f` simply runs.
+fn cpu_bound<R>(f: impl FnOnce() -> R) -> R {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == RuntimeFlavor::MultiThread => tokio::task::block_in_place(f),
+        _ => f(),
+    }
+}
+
 pub struct SessionCore {
     ring: RingBuffer,
     term: TermModel,
@@ -91,7 +103,7 @@ impl SessionCore {
                 offset,
                 bytes: Bytes::from(bytes),
             },
-            None => Resume::Snapshot(self.term.snapshot(end)),
+            None => Resume::Snapshot(cpu_bound(|| self.term.snapshot(end))),
         }
     }
 }
@@ -99,6 +111,44 @@ impl SessionCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn snapshot_resume() -> Resume {
+        let mut core = SessionCore::new(80, 24, 1024, 100);
+        core.push(b"hello");
+        core.resume(None, usize::MAX)
+    }
+
+    #[test]
+    fn snapshot_outside_a_runtime() {
+        assert_eq!(snapshot_resume().mode(), ResumeMode::Snapshot);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn snapshot_on_a_current_thread_runtime() {
+        assert_eq!(snapshot_resume().mode(), ResumeMode::Snapshot);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn snapshot_on_a_multi_thread_runtime_lets_other_tasks_run() {
+        // While the snapshot runs on this worker, a task queued behind it is
+        // picked up by another thread.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let r = tokio::spawn(async move {
+            cpu_bound(|| {
+                let other = tokio::spawn(async { 42 });
+                let _ = tx.send(other);
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            });
+            snapshot_resume().mode()
+        });
+        let other = rx.recv().unwrap();
+        let v = tokio::time::timeout(std::time::Duration::from_millis(150), other)
+            .await
+            .expect("other task ran while the CPU-bound section was busy")
+            .unwrap();
+        assert_eq!(v, 42);
+        assert_eq!(r.await.unwrap(), ResumeMode::Snapshot);
+    }
 
     #[test]
     fn push_returns_offsets() {
