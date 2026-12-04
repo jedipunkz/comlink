@@ -3,6 +3,7 @@
 //! Every length-prefixed frame carries exactly one message encoded with
 //! [`postcard`]. See `DESIGN.md` §6.
 
+pub use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "io")]
@@ -122,10 +123,13 @@ pub enum ServerMsg {
         snapshot: Snapshot,
     },
     /// PTY output. `offset` is the session offset of `bytes[0]`.
+    ///
+    /// `Bytes` lets the agent send slices of its output buffers without
+    /// copying them; on the wire it is the same as `Vec<u8>`.
     Output {
         ch: ChannelId,
         offset: u64,
-        bytes: Vec<u8>,
+        bytes: Bytes,
     },
     /// The session's process exited. Last message of the channel.
     Exited {
@@ -242,6 +246,8 @@ pub enum ErrorCode {
 pub enum CodecError {
     #[error("encode/decode failed: {0}")]
     Postcard(#[from] postcard::Error),
+    #[error("message of {0} bytes exceeds the frame limit")]
+    TooLarge(usize),
 }
 
 pub fn encode<T: Serialize>(msg: &T) -> Result<Vec<u8>, CodecError> {
@@ -351,9 +357,18 @@ mod tests {
         let msg = ServerMsg::Output {
             ch: 1,
             offset: 1000,
-            bytes: vec![b'x'; 10],
+            bytes: Bytes::from(vec![b'x'; 10]),
         };
         assert!(encode(&msg).unwrap().len() <= 10 + 6);
+    }
+
+    #[test]
+    fn bytes_encode_like_vec() {
+        let data = vec![0u8, 1, 200, 255];
+        assert_eq!(
+            postcard::to_stdvec(&Bytes::from(data.clone())).unwrap(),
+            postcard::to_stdvec(&data).unwrap()
+        );
     }
 
     #[test]

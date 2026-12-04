@@ -9,12 +9,14 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 use crate::runtime::{OpenDir, RuntimeDir};
 
 const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(5);
+/// Largest chunk relayed in one write.
+const RELAY_BUF: usize = 64 * 1024;
 
 /// Environment passed to an auto-started daemon (and so to its sessions).
 /// Everything else, in particular the SSH connection's `SSH_AUTH_SOCK`,
@@ -37,12 +39,12 @@ pub async fn run(rt: RuntimeDir) -> anyhow::Result<()> {
     let mut stdout = tokio::io::stdout();
 
     let up = async {
-        let r = tokio::io::copy(&mut stdin, &mut to_daemon).await;
+        let r = relay(&mut stdin, &mut to_daemon).await;
         let _ = to_daemon.shutdown().await;
         r
     };
     let down = async {
-        let r = tokio::io::copy(&mut from_daemon, &mut stdout).await;
+        let r = relay(&mut from_daemon, &mut stdout).await;
         let _ = stdout.flush().await;
         r
     };
@@ -55,6 +57,26 @@ pub async fn run(rt: RuntimeDir) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Copy until EOF, passing on whatever one read returns in one write.
+///
+/// `tokio::io::copy` reads at most 8 KiB at a time, which splits the agent's
+/// coalesced frames into several SSH packets (#8).
+async fn relay<R, W>(r: &mut R, w: &mut W) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; RELAY_BUF];
+    loop {
+        let n = r.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        w.write_all(&buf[..n]).await?;
+        w.flush().await?;
+    }
 }
 
 async fn connect_or_start(dir: &OpenDir) -> anyhow::Result<UnixStream> {

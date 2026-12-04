@@ -339,11 +339,20 @@ impl Link {
     }
 }
 
+/// Writes queued messages; a burst is flushed once, when the queue is empty.
 async fn write_loop(mut tx: ConnSender, mut rx: mpsc::UnboundedReceiver<ClientMsg>) {
-    while let Some(msg) = rx.recv().await {
-        match timeout(DEAD_AFTER, tx.send(&msg)).await {
-            Ok(Ok(())) => {}
-            _ => return,
+    while let Some(mut msg) = rx.recv().await {
+        loop {
+            if !matches!(timeout(DEAD_AFTER, tx.queue(&msg)).await, Ok(Ok(()))) {
+                return;
+            }
+            match rx.try_recv() {
+                Ok(next) => msg = next,
+                Err(_) => break,
+            }
+        }
+        if !matches!(timeout(DEAD_AFTER, tx.flush()).await, Ok(Ok(()))) {
+            return;
         }
     }
     let _ = timeout(Duration::from_secs(1), tx.close()).await;
