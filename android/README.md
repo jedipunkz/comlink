@@ -57,10 +57,13 @@ crypto are too slow on a phone). ABIs: `arm64-v8a`, `x86_64`.
 ## Using it
 
 1. Install `comlink-agent` on the server (see the top-level README).
-2. In the app, open the key screen and copy the device's public key.
-3. Add it to `~/.ssh/authorized_keys` on the server.
-4. Add a host (hostname, SSH port, user). Confirm the host key fingerprint on
+2. Choose how to log in. Either open the key screen (lock icon), copy the
+   device's public key and add it to `~/.ssh/authorized_keys` on the server;
+   or paste an existing private key on the key screen; or use a password.
+   Each host picks a key and/or a password in its settings. Keys and
+   passwords are stored encrypted with a key held in Android Keystore.
+3. Add a host (hostname, SSH port, user). Confirm the host key fingerprint on
    first connect.
-5. Open a session. The `⋮` menu adds a window or splits the current pane;
+4. Open a session. The `⋮` menu adds a window or splits the current pane;
    the bar above the terminal switches between panes (one is shown at a
    time) and makes the chosen one the session's active pane.

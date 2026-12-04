@@ -1,7 +1,11 @@
 package io.github.jedipunkz.comlink.conn
 
+import io.github.jedipunkz.comlink.data.DEVICE_KEY
 import io.github.jedipunkz.comlink.data.DeviceKey
 import io.github.jedipunkz.comlink.data.Host
+import io.github.jedipunkz.comlink.data.KeyRepository
+import io.github.jedipunkz.comlink.data.NO_KEY
+import io.github.jedipunkz.comlink.data.Sealer
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -62,7 +66,11 @@ class HostConnection internal constructor(val host: Host) : HostListener {
  * Open host connections, one per host, kept for the life of the process.
  * Unknown host keys are put to the user through [questions].
  */
-class Connections(private val key: DeviceKey, private val knownHostsPath: String) : HostKeyVerifier {
+class Connections(
+    private val key: DeviceKey,
+    private val keys: KeyRepository,
+    private val knownHostsPath: String,
+) : HostKeyVerifier {
     private val open = mutableMapOf<String, HostConnection>()
     private val _questions = MutableStateFlow<HostKeyQuestion?>(null)
     val questions: StateFlow<HostKeyQuestion?> = _questions
@@ -76,13 +84,22 @@ class Connections(private val key: DeviceKey, private val knownHostsPath: String
         val conn = HostConnection(host)
         withContext(Dispatchers.IO) {
             try {
+                val privateKey = when (host.keyId) {
+                    NO_KEY -> null
+                    DEVICE_KEY -> key.privateKey()
+                    else -> Sealer.open(
+                        keys.get(host.keyId)?.sealedPrivateKey
+                            ?: error("The key chosen for this host was deleted; edit the host."),
+                    )
+                }
                 conn.client = ComlinkHost.connect(
                     HostSettings(
                         host = host.hostname,
                         port = host.port.toUInt(),
                         user = host.user,
                         agentCommand = host.agentCommand,
-                        privateKeyOpenssh = key.privateKey(),
+                        privateKeyOpenssh = privateKey,
+                        password = host.sealedPassword?.let(Sealer::open),
                         knownHostsPath = knownHostsPath,
                     ),
                     this@Connections,

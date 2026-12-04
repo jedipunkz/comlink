@@ -35,6 +35,23 @@ pub fn generate_ed25519_key(comment: String) -> Result<GeneratedKey, ComlinkErro
     })
 }
 
+/// Read a private key pasted by the user (OpenSSH or PEM, encrypted with
+/// `passphrase` or not). Returns it unencrypted in OpenSSH format, for the
+/// app to encrypt with its own key, and its public key.
+#[uniffi::export]
+pub fn import_private_key(
+    text: String,
+    passphrase: Option<String>,
+) -> Result<GeneratedKey, ComlinkError> {
+    let key = decode_secret_key(text.trim(), passphrase.as_deref()).map_err(invalid)?;
+    let private_key_openssh = key.to_openssh(LineEnding::LF).map_err(invalid)?.to_string();
+    let public_key_openssh = key.public_key().to_openssh().map_err(invalid)?;
+    Ok(GeneratedKey {
+        private_key_openssh,
+        public_key_openssh,
+    })
+}
+
 /// The `authorized_keys` line of an OpenSSH private key.
 #[uniffi::export]
 pub fn public_key_of(private_key_openssh: String) -> Result<String, ComlinkError> {
@@ -69,6 +86,36 @@ mod tests {
         );
         let b = generate_ed25519_key("phone".into()).unwrap();
         assert_ne!(a.public_key_openssh, b.public_key_openssh);
+    }
+
+    #[test]
+    fn imported_keys_are_returned_unencrypted() {
+        let a = generate_ed25519_key("laptop".into()).unwrap();
+        let pasted = format!("\n  {}\n", a.private_key_openssh);
+        let imported = import_private_key(pasted, None).unwrap();
+        assert_eq!(imported.public_key_openssh, a.public_key_openssh);
+        assert_eq!(
+            public_key_of(imported.private_key_openssh).unwrap(),
+            a.public_key_openssh
+        );
+        // A passphrase-protected key, made by ssh-keygen for this test.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key");
+        let status = std::process::Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "secret", "-C", "test", "-f"])
+            .arg(&path)
+            .status()
+            .expect("ssh-keygen not found (install openssh-client)");
+        assert!(status.success());
+        let encrypted = std::fs::read_to_string(&path).unwrap();
+        let public = std::fs::read_to_string(path.with_extension("pub")).unwrap();
+        let public = public.trim();
+        assert!(import_private_key(encrypted.clone(), None).is_err());
+        assert!(import_private_key(encrypted.clone(), Some("wrong".into())).is_err());
+        let imported = import_private_key(encrypted, Some("secret".into())).unwrap();
+        assert_eq!(imported.public_key_openssh, public);
+        // Stored unencrypted: readable without the passphrase.
+        assert_eq!(public_key_of(imported.private_key_openssh).unwrap(), public);
     }
 
     #[test]

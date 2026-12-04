@@ -80,6 +80,9 @@ pub enum SshAuth {
     Key(Arc<PrivateKey>),
     /// Keys offered by the agent at `$SSH_AUTH_SOCK`.
     Agent,
+    /// The `password` method, then `keyboard-interactive` answered with the
+    /// password (servers that leave passwords to PAM).
+    Password(String),
 }
 
 impl std::fmt::Debug for SshAuth {
@@ -88,6 +91,7 @@ impl std::fmt::Debug for SshAuth {
             SshAuth::KeyFile { path, .. } => write!(f, "key file {}", path.display()),
             SshAuth::Key(_) => write!(f, "in-memory key"),
             SshAuth::Agent => write!(f, "ssh-agent"),
+            SshAuth::Password(_) => write!(f, "password"),
         }
     }
 }
@@ -386,12 +390,57 @@ async fn authenticate(handle: &mut Handle<ClientHandler>, cfg: &SshConfig) -> Re
                     }
                 }
             }
+            SshAuth::Password(password) => {
+                tried.push("password".into());
+                if handle
+                    .authenticate_password(&cfg.user, password.as_str())
+                    .await?
+                    .success()
+                    || keyboard_interactive(handle, &cfg.user, password).await?
+                {
+                    return Ok(());
+                }
+            }
         }
     }
     Err(SshError::AuthFailed {
         user: cfg.user.clone(),
         tried,
     })
+}
+
+/// Answer hidden prompts with the password, visible ones (not asking for
+/// a password) with nothing.
+async fn keyboard_interactive(
+    handle: &mut Handle<ClientHandler>,
+    user: &str,
+    password: &str,
+) -> Result<bool, SshError> {
+    use client::KeyboardInteractiveAuthResponse as Reply;
+    let mut reply = handle
+        .authenticate_keyboard_interactive_start(user, None)
+        .await?;
+    // Some servers send a round without prompts first; more rounds than
+    // this ask for something else (e.g. a one-time code).
+    for _ in 0..3 {
+        let Reply::InfoRequest { prompts, .. } = reply else {
+            break;
+        };
+        let answers = prompts
+            .iter()
+            .map(|p| {
+                if p.echo {
+                    String::new()
+                } else {
+                    password.to_string()
+                }
+            })
+            .collect();
+        reply = handle
+            .authenticate_keyboard_interactive_respond(answers)
+            .await?;
+    }
+    Ok(matches!(reply, Reply::Success))
 }
 
 async fn try_key(
@@ -422,6 +471,124 @@ pub fn default_identity_files() -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod password {
+        use super::*;
+        use russh::MethodKind;
+        use russh::server::{self, Auth, Response};
+        use std::borrow::Cow;
+        use std::time::Duration;
+
+        struct AnyHost;
+        impl HostKeyStore for AnyHost {
+            fn check(&self, _: &str, _: u16, _: &PublicKey) -> Result<HostKeyStatus, String> {
+                Ok(HostKeyStatus::Known)
+            }
+            fn learn(&self, _: &str, _: u16, _: &PublicKey) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        /// Accepts "pw" through `password`, or only through
+        /// `keyboard-interactive` (after a visible prompt for a name).
+        struct Server {
+            pam: bool,
+        }
+        impl server::Handler for Server {
+            type Error = russh::Error;
+
+            async fn auth_password(
+                &mut self,
+                _: &str,
+                password: &str,
+            ) -> Result<Auth, Self::Error> {
+                Ok(if !self.pam && password == "pw" {
+                    Auth::Accept
+                } else {
+                    Auth::reject()
+                })
+            }
+
+            async fn auth_keyboard_interactive<'a>(
+                &'a mut self,
+                _: &str,
+                _: &str,
+                response: Option<Response<'a>>,
+            ) -> Result<Auth, Self::Error> {
+                if !self.pam {
+                    return Ok(Auth::reject());
+                }
+                let Some(mut answers) = response else {
+                    return Ok(Auth::Partial {
+                        name: "".into(),
+                        instructions: "".into(),
+                        prompts: Cow::Owned(vec![
+                            ("Name: ".into(), true),
+                            ("Password: ".into(), false),
+                        ]),
+                    });
+                };
+                let (name, password) = (answers.next(), answers.next());
+                Ok(
+                    if name.as_deref() == Some(b"".as_ref())
+                        && password.as_deref() == Some(b"pw".as_ref())
+                    {
+                        Auth::Accept
+                    } else {
+                        Auth::reject()
+                    },
+                )
+            }
+        }
+
+        async fn login(pam: bool, password: &str) -> Result<(), SshError> {
+            let (client_io, server_io) = tokio::io::duplex(1 << 16);
+            let config = Arc::new(server::Config {
+                methods: (&[MethodKind::Password, MethodKind::KeyboardInteractive][..]).into(),
+                auth_rejection_time: Duration::from_millis(1),
+                keys: vec![PrivateKey::from(
+                    russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[7; 32]),
+                )],
+                ..Default::default()
+            });
+            tokio::spawn(async move {
+                if let Ok(session) = server::run_stream(config, server_io, Server { pam }).await {
+                    let _ = session.await;
+                }
+            });
+            let cfg = SshConfig {
+                host: "test".into(),
+                port: 22,
+                user: "me".into(),
+                auth: vec![SshAuth::Password(password.into())],
+                agent_command: String::new(),
+                host_keys: Arc::new(AnyHost),
+                unknown_host: UnknownHostPolicy::Reject,
+            };
+            let handler = ClientHandler {
+                host: cfg.host.clone(),
+                port: cfg.port,
+                store: Arc::clone(&cfg.host_keys),
+                unknown: UnknownHostPolicy::Reject,
+            };
+            let config = Arc::new(client::Config {
+                preferred: preferred_algorithms(),
+                ..Default::default()
+            });
+            let mut handle = client::connect_stream(config, client_io, handler).await?;
+            authenticate(&mut handle, &cfg).await
+        }
+
+        #[tokio::test]
+        async fn password_and_keyboard_interactive() {
+            login(false, "pw").await.unwrap();
+            login(true, "pw").await.unwrap();
+            for pam in [false, true] {
+                let err = login(pam, "wrong").await.unwrap_err();
+                assert!(matches!(err, SshError::AuthFailed { .. }), "{err:?}");
+            }
+        }
+    }
 
     const ED25519_A: &str =
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";

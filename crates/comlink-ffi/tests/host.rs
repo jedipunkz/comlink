@@ -127,7 +127,8 @@ fn ssh_settings_are_validated_before_connecting() {
         port,
         user: "me".into(),
         agent_command: "comlink-agent bridge".into(),
-        private_key_openssh: key.into(),
+        private_key_openssh: Some(key.into()),
+        password: None,
         known_hosts_path: "/nonexistent/known_hosts".into(),
     };
     let connect = |s| ComlinkHost::connect(s, Arc::new(Never), collector().0).err();
@@ -142,5 +143,13 @@ fn ssh_settings_are_validated_before_connecting() {
     assert!(matches!(
         connect(settings(22, "garbage")),
         Some(comlink_ffi::ComlinkError::InvalidKey(_))
+    ));
+    let neither = comlink_ffi::HostSettings {
+        private_key_openssh: None,
+        ..settings(22, "")
+    };
+    assert!(matches!(
+        connect(neither),
+        Some(comlink_ffi::ComlinkError::InvalidSettings(_))
     ));
 }
