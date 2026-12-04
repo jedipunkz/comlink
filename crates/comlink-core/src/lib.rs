@@ -14,7 +14,7 @@ pub mod ssh;
 mod terminal;
 
 pub use backoff::Backoff;
-pub use connection::{ConnReceiver, ConnSender, Connection, Endpoint, Error};
+pub use connection::{AgentInfo, ConnReceiver, ConnSender, Connection, Endpoint, Error};
 pub use input::PendingInput;
 pub use terminal::{Applied, TerminalState};
 

@@ -263,40 +263,51 @@ Cost: each reconnect needs an SSH handshake (TCP + key exchange + auth: about 3�
 
 Messages are encoded with `postcard`. On the byte stream each message is prefixed with its length as a `u32` big-endian. Maximum frame size: 16 MiB (larger frames close the connection). The same framing is used on the daemon socket and the holder sockets.
 
+Protocol version 2. Three kinds of messages:
+
+- **Requests** carry a client-chosen `id` and are answered by exactly one `Response { id, result }`, where `result` is a `Reply` or an `ErrorBody { code, message }`. Responses can arrive out of order (`KillSession` answers when the session has exited), and other messages can be interleaved.
+- **Channel messages** belong to one attachment. `Attach` returns a channel handle `ch` (a `u32` scoped to the connection). Hot-path messages carry `ch` instead of the session id string.
+- **Connection messages**: `Hello`/`HelloAck`, `Ping`/`Pong`, `Error`.
+
 Client → Agent:
 
 | Message | Fields | Purpose |
 |---|---|---|
-| `Hello` | `protocol_version`, `client_name` | Start handshake |
-| `ListSessions` | — | Enumerate sessions (includes activity) |
-| `CreateSession` | `name?`, `cols`, `rows`, `command?`, `env?` | New PTY session |
-| `Attach` | `session_id`, `last_offset?`, `cols`, `rows` | Attach / resume |
-| `Detach` | `session_id` | Detach without killing |
-| `Input` | `session_id`, `bytes` | Keystrokes / paste |
-| `Resize` | `session_id`, `cols`, `rows` | Window size change |
-| `Ack` | `session_id`, `offset` | Output received up to offset |
-| `KillSession` | `session_id` | Terminate a session, or remove an exited one |
-| `WatchActivity` | `enabled` | Receive `ActivityChanged` / `Notification` for all sessions (§8) |
+| `Hello` | `protocol_version`, `client_name`, `features` | Start handshake |
+| `Request` | `id`, body (below) | Request with a response |
+| `Input` | `ch`, `bytes` | Keystrokes / paste, at most `limits.max_input` bytes |
+| `Resize` | `ch`, `cols`, `rows` | Window size change |
+| `Ack` | `ch`, `offset` | Output received up to offset |
 | `Ping` | `nonce` | Liveness |
+
+Request bodies → successful reply:
+
+| Request | Fields | Reply |
+|---|---|---|
+| `ListSessions` | — | `SessionList [SessionInfo]` |
+| `CreateSession` | `name?`, `cols`, `rows`, `command?`, `env` | `SessionCreated SessionInfo` |
+| `Attach` | `session_id`, `last_offset?`, `cols`, `rows` | `Attached { ch, mode: Incremental \| Snapshot }` |
+| `Detach` | `ch` | `Detached` |
+| `KillSession` | `session_id` | `SessionKilled` (after the session has exited) |
+| `WatchActivity` | `enabled` | (M5, feature `activity`) |
 
 Agent → Client:
 
 | Message | Fields | Purpose |
 |---|---|---|
-| `HelloAck` | `protocol_version`, `agent_version` | Handshake |
-| `SessionList` | `[SessionInfo]` | id, name, created_at, last_active, size, attached_clients, exited, activity |
-| `SessionCreated` | `SessionInfo` | Reply to `CreateSession` |
-| `Attached` | `session_id`, `mode: Incremental \| Snapshot` | Attach result |
-| `Detached` | `session_id` | Reply to `Detach` |
-| `Snapshot` | `session_id`, `offset`, `cols`, `rows`, `data` | Full state (see below) |
-| `Output` | `session_id`, `offset`, `bytes` | PTY output starting at offset |
-| `SessionExited` | `session_id`, `exit_code` | Process ended |
-| `SessionKilled` | `session_id` | Reply to `KillSession` |
-| `ActivityChanged` | `session_id`, `Activity` | Activity state change (§8) |
-| `Notification` | `session_id`, `title?`, `body` | Program-requested notification (§8) |
-| `Clipboard` | `session_id`, `data` | Program-requested clipboard write (§9) |
+| `HelloAck` | `protocol_version`, `agent_version`, `features`, `limits` | Handshake |
+| `Response` | `id`, `result` | Answer to a request |
+| `Snapshot` | `ch`, `offset`, `cols`, `rows`, `data` | Full state (see below) |
+| `Output` | `ch`, `offset`, `bytes` | PTY output starting at offset |
+| `Exited` | `ch`, `exit_code` | Process ended; last message of the channel |
+| `ChannelError` | `ch`, `ErrorBody` | A channel message failed (e.g. `InputOverflow`, `UnknownChannel`) |
+| `ActivityChanged` | `session_id`, `Activity` | Activity state change (§8, feature `activity`) |
+| `Notification` | `session_id`, `title?`, `body` | Program-requested notification (§8, feature `activity`) |
+| `Clipboard` | `ch`, `data` | Program-requested clipboard write (§9, feature `clipboard`) |
 | `Pong` | `nonce` | Liveness |
-| `Error` | `code`, `message` | Error |
+| `Error` | `ErrorBody` | Connection-level error (handshake, undecodable message) |
+
+Capabilities: `Hello.features` lists optional message families the client understands; `HelloAck.features` is the subset the agent enables. The agent sends messages of a family only when it is enabled, so new families do not break older clients (postcard cannot skip unknown enum variants). `HelloAck.limits` announces `max_frame` (16 MiB), `max_input` (64 KiB per `Input`) and `input_budget` (1 MiB, §4.2). Clients split larger input. A protocol version mismatch is refused with `VersionMismatch`. The agent and client are released together; after upgrading the agent, restart a running daemon.
 
 Snapshot encoding: `data` is a stream of terminal escape sequences that, written to a freshly reset terminal of `cols` x `rows`, reproduces scrollback, screen, cursor and input modes (full reset, scrollback lines, alternate-screen switch if active, then `vt100::Screen::state_formatted()`). The CLI writes it straight to the local terminal; the app feeds it into its VT model. Limitation: while the alternate screen is active, the main screen underneath is not transferred. A `Snapshot` may arrive mid-stream (flow-control resync, §5.3); clients must handle it at any time.
 
@@ -449,12 +460,11 @@ comlink capture -b tests | grep -- '--- FAIL'
 
 ### 10.4 Protocol additions
 
-| Message | Direction | Purpose |
+| Addition | Kind | Purpose |
 |---|---|---|
-| `CreateSession.label` | C → A | Optional label |
-| `Capture { target, scrollback, max_lines, ansi }` | C → A | Request screen text |
-| `Captured { session_id, text }` | A → C | Reply |
-| `Resolve { target }` / `Resolved { session_id }` | both | Label → ID lookup |
+| `CreateSession.label` | request field | Optional label |
+| `Capture { target, scrollback, max_lines, ansi }` → `Captured { session_id, text }` | request / reply | Screen text |
+| `Resolve { target }` → `Resolved { session_id }` | request / reply | Label → ID lookup |
 
 `wait` and `events` are built on `WatchActivity` (§8.3), which also reports exits of sessions that are not attached. `send` uses `Input`.
 

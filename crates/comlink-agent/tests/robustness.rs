@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use comlink_agent::{SessionConfig as AgentConfig, SessionManager, serve};
-use comlink_core::proto::{ClientMsg, ErrorCode, ServerMsg};
+use comlink_core::proto::{ClientMsg, ErrorCode, Reply, Request, ServerMsg};
 use comlink_core::{Connection, Endpoint};
 use tokio::time::timeout;
 
@@ -123,6 +123,19 @@ async fn input_flood_to_a_program_not_reading_does_not_stall_the_connection() {
         .await
         .unwrap()
         .id;
+    let ch = match c
+        .request(Request::Attach {
+            session_id: id.clone(),
+            last_offset: None,
+            cols: 80,
+            rows: 24,
+        })
+        .await
+        .unwrap()
+    {
+        Reply::Attached { ch, .. } => ch,
+        other => panic!("unexpected {other:?}"),
+    };
     // Let `stty raw` take effect.
     tokio::time::sleep(Duration::from_millis(300)).await;
 
@@ -131,7 +144,7 @@ async fn input_flood_to_a_program_not_reading_does_not_stall_the_connection() {
     timeout(Duration::from_secs(20), async {
         for _ in 0..2048 {
             c.send(&ClientMsg::Input {
-                session_id: id.clone(),
+                ch,
                 bytes: chunk.clone(),
             })
             .await
@@ -147,10 +160,13 @@ async fn input_flood_to_a_program_not_reading_does_not_stall_the_connection() {
         loop {
             match c.recv().await.unwrap() {
                 ServerMsg::Pong { nonce: 7 } => return,
-                ServerMsg::Error {
-                    code: ErrorCode::InputOverflow,
-                    ..
-                } => overflow += 1,
+                ServerMsg::ChannelError { ch: c2, error }
+                    if c2 == ch && error.code == ErrorCode::InputOverflow =>
+                {
+                    overflow += 1
+                }
+                // Snapshot of the attach, echo-free screen.
+                ServerMsg::Snapshot { .. } | ServerMsg::Output { .. } => {}
                 other => panic!("unexpected {other:?}"),
             }
         }

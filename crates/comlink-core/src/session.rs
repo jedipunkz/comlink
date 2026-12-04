@@ -3,7 +3,7 @@
 //! ```text
 //! loop {
 //!     connect + Hello
-//!     Attach { last_offset }          // incremental or snapshot resume
+//!     Request Attach { last_offset }  // → channel id; incremental or snapshot resume
 //!     flush input typed while offline
 //!     relay output / input / resize, Ping every PING_INTERVAL
 //!     on error: emit Disconnected, back off, retry
@@ -13,7 +13,10 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use comlink_proto::{ClientMsg, ResumeMode, ServerMsg, SessionId};
+use comlink_proto::ResumeMode;
+use comlink_proto::{
+    ChannelId, ClientMsg, ErrorBody, ErrorCode, Reply, Request, ServerMsg, SessionId,
+};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until};
 
@@ -27,6 +30,9 @@ pub const PING_INTERVAL: Duration = Duration::from_secs(15);
 pub const DEAD_AFTER: Duration = Duration::from_secs(45);
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const ACK_EVERY: u64 = 64 * 1024;
+/// Request id of the `Attach` on each connection (one request per connection).
+const ATTACH_ID: u32 = 1;
+const DETACH_ID: u32 = 2;
 const PENDING_INPUT_CAP: usize = 4096;
 
 #[derive(Debug, Clone)]
@@ -117,7 +123,8 @@ pub fn spawn(cfg: SessionConfig) -> (SessionHandle, mpsc::UnboundedReceiver<Sess
         events: ev_tx,
         terminal: Arc::clone(&terminal),
         pending: PendingInput::new(PENDING_INPUT_CAP),
-        live: false,
+        ch: None,
+        max_input: usize::MAX,
     };
     tokio::spawn(driver.run());
     (
@@ -137,8 +144,10 @@ struct Driver {
     events: mpsc::UnboundedSender<SessionEvent>,
     terminal: Arc<Mutex<TerminalState>>,
     pending: PendingInput,
-    /// Set when the agent confirmed `Attach` on the current connection.
-    live: bool,
+    /// Channel of the current connection, once the agent confirmed `Attach`.
+    ch: Option<ChannelId>,
+    /// `Limits::max_input` of the current agent.
+    max_input: usize,
 }
 
 /// Why an attached connection ended.
@@ -172,6 +181,7 @@ impl Driver {
             .await
             {
                 Ok(Ok(conn)) => {
+                    self.max_input = (conn.info().limits.max_input as usize).max(1);
                     let (tx, rx) = conn.split();
                     self.attached(tx, rx, &mut backoff).await
                 }
@@ -245,14 +255,14 @@ impl Driver {
         mut rx: ConnReceiver,
         backoff: &mut Backoff,
     ) -> End {
-        let id = self.cfg.session_id.clone();
-        let attach = ClientMsg::Attach {
-            session_id: id.clone(),
+        let attach = Request::Attach {
+            session_id: self.cfg.session_id.clone(),
             last_offset: self.offset(),
             cols: self.cols,
             rows: self.rows,
         };
-        if let Err(e) = tx.send(&attach).await {
+        self.ch = None;
+        if let Err(e) = tx.request(ATTACH_ID, attach).await {
             return End::Lost(e);
         }
 
@@ -262,8 +272,6 @@ impl Driver {
         let mut last_rx = Instant::now();
         let mut last_ack = self.offset().unwrap_or(0);
         let mut nonce = 0u64;
-        let mut is_attached = false;
-        self.live = false;
 
         let end = loop {
             tokio::select! {
@@ -273,52 +281,56 @@ impl Driver {
                         Err(e) => break End::Lost(e),
                     };
                     last_rx = Instant::now();
-                    match self.on_server_msg(&id, msg) {
+                    let was_attached = self.ch.is_some();
+                    match self.on_server_msg(msg) {
                         Ok(Some(end)) => break end,
                         Ok(None) => {}
                         Err(e) => break End::Lost(e),
                     }
-                    if !is_attached && self.live {
+                    let Some(ch) = self.ch else { continue };
+                    if !was_attached {
                         // Agent confirmed the attach: flush offline input.
-                        is_attached = true;
                         backoff.reset();
                         let bytes = self.pending.take();
-                        if !bytes.is_empty()
-                            && let Err(e) = tx.send(&ClientMsg::Input { session_id: id.clone(), bytes }).await {
-                                break End::Lost(e);
-                            }
+                        if let Err(e) = self.send_input(&mut tx, ch, bytes).await {
+                            break End::Lost(e);
+                        }
                     }
                     if let Some(off) = self.offset()
                         && off - last_ack.min(off) >= ACK_EVERY {
                             last_ack = off;
-                            if let Err(e) = tx.send(&ClientMsg::Ack { session_id: id.clone(), offset: off }).await {
+                            if let Err(e) = tx.send(&ClientMsg::Ack { ch, offset: off }).await {
                                 break End::Lost(e);
                             }
                         }
                 }
                 cmd = self.cmd.recv() => {
-                    let msg = match cmd {
+                    let result = match cmd {
                         None | Some(Command::Detach) => {
-                            let _ = tx.send(&ClientMsg::Detach { session_id: id.clone() }).await;
+                            if let Some(ch) = self.ch {
+                                let _ = tx.request(DETACH_ID, Request::Detach { ch }).await;
+                            }
                             break End::Detached;
                         }
                         Some(Command::ReconnectNow) => break End::Reconnect,
                         Some(Command::Resize(c, r)) => {
                             self.set_size(c, r);
-                            ClientMsg::Resize { session_id: id.clone(), cols: c, rows: r }
+                            // Before the attach completes, the size goes with
+                            // the next Attach instead.
+                            match self.ch {
+                                Some(ch) => tx.send(&ClientMsg::Resize { ch, cols: c, rows: r }).await,
+                                None => Ok(()),
+                            }
                         }
-                        Some(Command::Input(bytes)) if is_attached => {
-                            ClientMsg::Input { session_id: id.clone(), bytes }
-                        }
-                        Some(Command::Input(bytes)) => {
-                            self.buffer_input(&bytes);
-                            continue;
-                        }
+                        Some(Command::Input(bytes)) => match self.ch {
+                            Some(ch) => self.send_input(&mut tx, ch, bytes).await,
+                            None => {
+                                self.buffer_input(&bytes);
+                                Ok(())
+                            }
+                        },
                     };
-                    if let Err(e) = tx.send(&msg).await {
-                        if let ClientMsg::Input { bytes, .. } = msg {
-                            self.buffer_input(&bytes);
-                        }
+                    if let Err(e) = result {
                         break End::Lost(e);
                     }
                 }
@@ -333,66 +345,88 @@ impl Driver {
                 }
             }
         };
+        self.ch = None;
         tx.close().await;
         end
     }
 
-    /// Returns `Ok(Some(end))` to stop the connection.
-    fn on_server_msg(&mut self, id: &str, msg: ServerMsg) -> Result<Option<End>, Error> {
-        let mut term = self.terminal.lock().unwrap_or_else(|e| e.into_inner());
-        match msg {
-            ServerMsg::Attached { session_id, mode } if session_id == id => {
-                drop(term);
-                self.live = true;
-                self.emit(SessionEvent::Connected { mode });
+    /// Send input in pieces of at most `max_input` bytes. On failure the
+    /// unsent rest is buffered for the next connection.
+    async fn send_input(
+        &mut self,
+        tx: &mut ConnSender,
+        ch: ChannelId,
+        bytes: Vec<u8>,
+    ) -> Result<(), Error> {
+        let mut rest = &bytes[..];
+        while !rest.is_empty() {
+            let (piece, tail) = rest.split_at(rest.len().min(self.max_input));
+            let msg = ClientMsg::Input {
+                ch,
+                bytes: piece.to_vec(),
+            };
+            if let Err(e) = tx.send(&msg).await {
+                self.buffer_input(rest);
+                return Err(e);
             }
-            ServerMsg::Snapshot {
-                session_id,
-                snapshot,
-            } if session_id == id => {
+            rest = tail;
+        }
+        Ok(())
+    }
+
+    /// Returns `Ok(Some(end))` to stop the connection.
+    fn on_server_msg(&mut self, msg: ServerMsg) -> Result<Option<End>, Error> {
+        match msg {
+            ServerMsg::Response {
+                id: ATTACH_ID,
+                result,
+            } => match result {
+                Ok(Reply::Attached { ch, mode }) => {
+                    self.ch = Some(ch);
+                    self.emit(SessionEvent::Connected { mode });
+                }
+                Ok(other) => return Err(Error::UnexpectedReply(Box::new(other))),
+                Err(e) => return Ok(Some(end_for(e)?)),
+            },
+            ServerMsg::Snapshot { ch, snapshot } if Some(ch) == self.ch => {
+                let mut term = self.terminal.lock().unwrap_or_else(|e| e.into_inner());
                 if let Applied::Reset(data) = term.apply_snapshot(&snapshot) {
                     let data = data.to_vec();
                     drop(term);
                     self.emit(SessionEvent::Reset(data));
                 }
             }
-            ServerMsg::Output {
-                session_id,
-                offset,
-                bytes,
-            } if session_id == id => match term.apply_output(offset, &bytes) {
-                Ok(Applied::Output(new)) => {
+            ServerMsg::Output { ch, offset, bytes } if Some(ch) == self.ch => {
+                let mut term = self.terminal.lock().unwrap_or_else(|e| e.into_inner());
+                if let Applied::Output(new) = term.apply_output(offset, &bytes)? {
                     let new = new.to_vec();
                     drop(term);
                     self.emit(SessionEvent::Output(new));
                 }
-                Ok(_) => {}
-                Err(e) => return Err(e),
-            },
-            ServerMsg::SessionExited {
-                session_id,
-                exit_code,
-            } if session_id == id => return Ok(Some(End::Exited(exit_code))),
-            ServerMsg::SessionKilled { session_id } if session_id == id => {
-                return Ok(Some(End::Exited(None)));
             }
-            ServerMsg::Error { code, message } => {
-                use comlink_proto::ErrorCode::*;
-                return Ok(Some(match code {
-                    SessionNotFound | VersionMismatch | HandshakeRequired => {
-                        End::Fatal(format!("{code:?}: {message}"))
-                    }
-                    SessionExited => End::Exited(None),
-                    InputOverflow => {
-                        drop(term);
-                        self.emit(SessionEvent::InputRejected);
-                        return Ok(None);
-                    }
-                    _ => return Err(Error::Agent { code, message }),
-                }));
+            ServerMsg::Exited { ch, exit_code } if Some(ch) == self.ch => {
+                return Ok(Some(End::Exited(exit_code)));
             }
+            ServerMsg::ChannelError { ch, error } if Some(ch) == self.ch => {
+                if error.code == ErrorCode::InputOverflow {
+                    self.emit(SessionEvent::InputRejected);
+                } else {
+                    return Ok(Some(end_for(error)?));
+                }
+            }
+            ServerMsg::Error(e) => return Ok(Some(end_for(e)?)),
             _ => {}
         }
         Ok(None)
+    }
+}
+
+/// How an agent error ends the connection: `Err` to reconnect.
+fn end_for(e: ErrorBody) -> Result<End, Error> {
+    use ErrorCode::*;
+    match e.code {
+        SessionNotFound | VersionMismatch | HandshakeRequired => Ok(End::Fatal(e.to_string())),
+        SessionExited => Ok(End::Exited(None)),
+        _ => Err(e.into()),
     }
 }
