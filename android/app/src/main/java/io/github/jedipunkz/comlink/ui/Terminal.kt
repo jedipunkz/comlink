@@ -1,0 +1,176 @@
+package io.github.jedipunkz.comlink.ui
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import io.github.jedipunkz.comlink.ComlinkApp
+import io.github.jedipunkz.comlink.terminal.Key
+import io.github.jedipunkz.comlink.terminal.TerminalView
+import uniffi.comlink_ffi.SessionListener
+import uniffi.comlink_ffi.SessionStatus
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun TerminalScreen(app: ComlinkApp, hostId: String, sessionId: String, onBack: () -> Unit) {
+    val context = LocalContext.current
+    var retry by remember { mutableStateOf(0) }
+    val (host, conn) = rememberConnection(app, hostId, retry)
+    val link = conn?.state?.collectAsState()?.value
+    val view = remember { TerminalView(context) }
+    var status by remember { mutableStateOf<String?>("Attaching…") }
+    var ended by remember { mutableStateOf(false) }
+    var menu by remember { mutableStateOf(false) }
+    val ctrl by view.ctrl.collectAsState()
+    val alt by view.alt.collectAsState()
+
+    DisposableEffect(conn) {
+        val client = conn?.ffi
+        val session = client?.attach(
+            sessionId,
+            view.cols.toUInt(),
+            view.rows.toUInt(),
+            object : SessionListener {
+                override fun onStatus(status: SessionStatus) {
+                    if (status is SessionStatus.ScreenChanged) {
+                        view.requestFrame()
+                        return
+                    }
+                    view.post { apply(status) }
+                }
+
+                fun apply(s: SessionStatus) {
+                    when (s) {
+                        is SessionStatus.Connected -> status = null
+                        is SessionStatus.Disconnected -> status = "Reconnecting: ${s.reason}"
+                        is SessionStatus.InputDropped -> status = "Offline: ${s.bytes} bytes of input were dropped"
+                        is SessionStatus.InputRejected -> status = "The program is not reading input; keys were discarded"
+                        is SessionStatus.Exited -> {
+                            status = "Session ended" + (s.exitCode?.let { " (exit $it)" } ?: "")
+                            ended = true
+                        }
+                        is SessionStatus.Fatal -> {
+                            status = s.message
+                            ended = true
+                        }
+                        SessionStatus.ScreenChanged -> {}
+                    }
+                }
+            },
+        )
+        view.session = session
+        onDispose {
+            view.session = null
+            session?.detach()
+            session?.close()
+        }
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text(host?.title ?: "", maxLines = 1) },
+                navigationIcon = {
+                    IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+                },
+                actions = {
+                    IconButton(onClick = { view.showKeyboard() }) { Icon(Icons.Filled.Edit, "Keyboard") }
+                    IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, "More") }
+                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                        DropdownMenuItem(text = { Text("Paste") }, onClick = {
+                            menu = false
+                            val clip = context.getSystemService(ClipboardManager::class.java)?.primaryClip
+                            val text = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)
+                            if (!text.isNullOrEmpty()) view.paste(text.toString())
+                        })
+                        DropdownMenuItem(text = { Text("Copy screen text") }, onClick = {
+                            menu = false
+                            context.getSystemService(ClipboardManager::class.java)
+                                ?.setPrimaryClip(ClipData.newPlainText("terminal", view.screenText()))
+                        })
+                    }
+                },
+            )
+        },
+    ) { padding ->
+        Column(Modifier.padding(padding).imePadding().fillMaxSize()) {
+            LinkStatus(link) {
+                host?.let { app.connections.close(it.id) }
+                retry++
+            }
+            status?.takeIf { link is io.github.jedipunkz.comlink.conn.LinkState.Connected || ended }?.let {
+                Text(
+                    it,
+                    color = if (ended) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                )
+            }
+            AndroidView(factory = { view }, modifier = Modifier.weight(1f).fillMaxWidth())
+            ExtraKeys(view, ctrl, alt)
+        }
+    }
+}
+
+/** The extra key row (DESIGN.md §4.4). Ctrl and Alt apply to the next key. */
+@Composable
+private fun ExtraKeys(view: TerminalView, ctrl: Boolean, alt: Boolean) {
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(4.dp)) {
+        @Composable
+        fun key(label: String, onClick: () -> Unit) =
+            OutlinedButton(onClick = onClick, modifier = Modifier.padding(horizontal = 2.dp)) { Text(label) }
+
+        @Composable
+        fun toggle(label: String, on: Boolean, onClick: () -> Unit) =
+            if (on) {
+                FilledTonalButton(onClick = onClick, modifier = Modifier.padding(horizontal = 2.dp)) { Text(label) }
+            } else {
+                key(label, onClick)
+            }
+
+        key("Esc") { view.sendKey(Key.Escape) }
+        toggle("Ctrl", ctrl) { view.toggleCtrl() }
+        toggle("Alt", alt) { view.toggleAlt() }
+        key("Tab") { view.sendKey(Key.Tab) }
+        key("←") { view.sendKey(Key.Left) }
+        key("↓") { view.sendKey(Key.Down) }
+        key("↑") { view.sendKey(Key.Up) }
+        key("→") { view.sendKey(Key.Right) }
+        key("Home") { view.sendKey(Key.Home) }
+        key("End") { view.sendKey(Key.End) }
+        key("PgUp") { view.sendKey(Key.PageUp) }
+        key("PgDn") { view.sendKey(Key.PageDown) }
+        for (c in listOf("|", "~", "/", "-")) key(c) { view.sendText(c) }
+    }
+}

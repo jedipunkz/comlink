@@ -48,3 +48,24 @@ jobs:
         run: |
           export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           cargo ndk --platform 26 -t arm64-v8a -t x86_64 build -p comlink-ffi --release --locked
+
+  android-app:
+    # Builds the APK (Rust library, UniFFI bindings, Kotlin) and runs the
+    # app's JVM unit tests with the SDK and NDK of the runner image.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo install cargo-ndk --version 4.1.2 --locked
+      - name: Build the APK and run unit tests
+        working-directory: android
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          ./gradlew --no-daemon :app:assembleDebug :app:testDebugUnitTest

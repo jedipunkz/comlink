@@ -1,0 +1,119 @@
+package io.github.jedipunkz.comlink.conn
+
+import io.github.jedipunkz.comlink.data.DeviceKey
+import io.github.jedipunkz.comlink.data.Host
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import uniffi.comlink_ffi.ComlinkHost
+import uniffi.comlink_ffi.HostKeyPromptInfo
+import uniffi.comlink_ffi.HostKeyVerifier
+import uniffi.comlink_ffi.HostListener
+import uniffi.comlink_ffi.HostSettings
+import uniffi.comlink_ffi.HostStatus
+
+sealed interface LinkState {
+    data object Connecting : LinkState
+    data class Connected(val agentVersion: String) : LinkState
+    data class Disconnected(val reason: String, val retryInMs: Long) : LinkState
+    /** Stopped for good (host key, authentication, agent version). */
+    data class Failed(val message: String) : LinkState
+}
+
+/** A question for the user about a host key seen for the first time. */
+class HostKeyQuestion(val prompt: HostKeyPromptInfo) {
+    internal val answer = CompletableDeferred<Boolean>()
+    fun answer(trust: Boolean) {
+        answer.complete(trust)
+    }
+}
+
+/** One connection to a host, shared by every screen that uses it. */
+class HostConnection internal constructor(val host: Host) : HostListener {
+    private val _state = MutableStateFlow<LinkState>(LinkState.Connecting)
+    val state: StateFlow<LinkState> = _state
+    internal lateinit var client: ComlinkHost
+
+    /** Null if connecting failed before the library accepted the settings. */
+    val ffi: ComlinkHost? get() = if (::client.isInitialized) client else null
+
+    override fun onStatus(status: HostStatus) {
+        _state.value = when (status) {
+            is HostStatus.Connected -> LinkState.Connected(status.agentVersion)
+            is HostStatus.Disconnected -> LinkState.Disconnected(status.reason, status.retryInMs.toLong())
+            is HostStatus.Fatal -> LinkState.Failed(status.message)
+        }
+    }
+
+    internal fun fail(message: String) {
+        _state.value = LinkState.Failed(message)
+    }
+
+    internal fun closeClient() {
+        if (::client.isInitialized) client.close()
+    }
+}
+
+/**
+ * Open host connections, one per host, kept for the life of the process.
+ * Unknown host keys are put to the user through [questions].
+ */
+class Connections(private val key: DeviceKey, private val knownHostsPath: String) : HostKeyVerifier {
+    private val open = mutableMapOf<String, HostConnection>()
+    private val _questions = MutableStateFlow<HostKeyQuestion?>(null)
+    val questions: StateFlow<HostKeyQuestion?> = _questions
+
+    /** The connection to [host], connecting if needed. */
+    suspend fun get(host: Host): HostConnection {
+        synchronized(open) {
+            open[host.id]?.takeIf { it.host == host && it.state.value !is LinkState.Failed }?.let { return it }
+        }
+        close(host.id)
+        val conn = HostConnection(host)
+        withContext(Dispatchers.IO) {
+            try {
+                conn.client = ComlinkHost.connect(
+                    HostSettings(
+                        host = host.hostname,
+                        port = host.port.toUInt(),
+                        user = host.user,
+                        agentCommand = host.agentCommand,
+                        privateKeyOpenssh = key.privateKey(),
+                        knownHostsPath = knownHostsPath,
+                    ),
+                    this@Connections,
+                    conn,
+                )
+            } catch (e: Exception) {
+                conn.fail(e.message ?: e.toString())
+            }
+        }
+        synchronized(open) { open[host.id] = conn }
+        return conn
+    }
+
+    /** Disconnect from a host (it was edited, deleted or failed). */
+    fun close(hostId: String) {
+        val conn = synchronized(open) { open.remove(hostId) } ?: return
+        conn.closeClient()
+    }
+
+    /** Called by the library on a background thread; waits for the user. */
+    override fun trustNewHost(prompt: HostKeyPromptInfo): Boolean {
+        val question = HostKeyQuestion(prompt)
+        _questions.value = question
+        return try {
+            runBlocking { withTimeoutOrNull(QUESTION_TIMEOUT_MS) { question.answer.await() } } ?: false
+        } finally {
+            _questions.compareAndSet(question, null)
+        }
+    }
+
+    private companion object {
+        const val QUESTION_TIMEOUT_MS = 120_000L
+    }
+}

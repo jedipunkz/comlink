@@ -1,0 +1,399 @@
+package io.github.jedipunkz.comlink.terminal
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Typeface
+import android.text.InputType
+import android.util.TypedValue
+import android.view.GestureDetector
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.view.View
+import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputMethodManager
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.max
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import uniffi.comlink_ffi.ComlinkSession
+import uniffi.comlink_ffi.Frame
+import uniffi.comlink_ffi.Span
+import uniffi.comlink_ffi.TermColor
+
+/**
+ * Draws an attached session and turns touch, soft-keyboard and hardware
+ * keyboard input into bytes for it.
+ *
+ * Frames are pulled from the session on the main thread when it reports
+ * a change ([requestFrame]); only changed rows are replaced.
+ */
+@SuppressLint("ViewConstructor")
+class TerminalView(context: Context) : View(context) {
+    /** Called with the grid size whenever it changes. */
+    var onGridSize: ((cols: Int, rows: Int) -> Unit)? = null
+
+    var session: ComlinkSession? = null
+        set(value) {
+            field = value
+            requestFrame()
+        }
+
+    /** Sticky modifiers from the extra-keys row; cleared after one key. */
+    private val _ctrl = MutableStateFlow(false)
+    private val _alt = MutableStateFlow(false)
+    val ctrl: StateFlow<Boolean> = _ctrl
+    val alt: StateFlow<Boolean> = _alt
+
+    private val density = resources.displayMetrics
+    private var fontSizeSp = 14f
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.MONOSPACE }
+    private val fill = Paint()
+    private var cellW = 1f
+    private var cellH = 1f
+    private var ascent = 0f
+
+    var cols = 80
+        private set
+    var rows = 24
+        private set
+
+    private var lines: Array<List<Span>> = emptyArray()
+    private var frame: Frame? = null
+    private val framePending = AtomicBoolean(false)
+    private var scrollAccum = 0f
+
+    init {
+        isFocusable = true
+        isFocusableInTouchMode = true
+        setBackgroundColor(Palette.DEFAULT_BG)
+        updateMetrics()
+    }
+
+    // ---------------------------------------------------------------- frames
+
+    /** Pull the next frame on the main thread (safe from any thread). */
+    fun requestFrame() {
+        if (framePending.compareAndSet(false, true)) {
+            post {
+                framePending.set(false)
+                val f = session?.takeFrame() ?: return@post
+                applyFrame(f)
+            }
+        }
+    }
+
+    private fun applyFrame(f: Frame) {
+        val n = f.rows.toInt()
+        if (f.full || lines.size != n) lines = Array(n) { emptyList() }
+        for (line in f.lines) {
+            val r = line.row.toInt()
+            if (r in lines.indices) lines[r] = line.spans
+        }
+        frame = f
+        invalidate()
+    }
+
+    /** Text of the visible screen. */
+    fun screenText(): String = session?.screenText().orEmpty()
+
+    // ---------------------------------------------------------------- input
+
+    /** Send typed text, applying (and clearing) sticky modifiers. */
+    fun sendText(text: String) {
+        if (text.isEmpty()) return
+        val mods = takeModifiers()
+        if (mods.any) {
+            // Sticky modifiers apply to the first character only.
+            val first = text.substring(0, text.offsetByCodePoints(0, 1))
+            send(KeyEncoder.text(first, mods) + KeyEncoder.text(text.substring(first.length)))
+        } else {
+            send(KeyEncoder.text(text))
+        }
+    }
+
+    fun sendKey(key: Key, extra: Modifiers = Modifiers()) {
+        val sticky = takeModifiers()
+        val mods = Modifiers(
+            ctrl = extra.ctrl || sticky.ctrl,
+            alt = extra.alt || sticky.alt,
+            shift = extra.shift,
+        )
+        send(KeyEncoder.key(key, mods, frame?.applicationCursor == true))
+    }
+
+    fun paste(text: String) {
+        send(Paste.encode(text, frame?.bracketedPaste == true))
+    }
+
+    fun toggleCtrl() {
+        _ctrl.value = !_ctrl.value
+    }
+
+    fun toggleAlt() {
+        _alt.value = !_alt.value
+    }
+
+    private fun takeModifiers(): Modifiers {
+        val m = Modifiers(ctrl = _ctrl.value, alt = _alt.value)
+        _ctrl.value = false
+        _alt.value = false
+        return m
+    }
+
+    private fun send(bytes: ByteArray) {
+        val s = session ?: return
+        // Typing returns to the live screen.
+        if ((frame?.viewOffset ?: 0u) != 0u) {
+            s.scrollTo(0u)
+            requestFrame()
+        }
+        s.input(bytes)
+    }
+
+    fun showKeyboard() {
+        requestFocus()
+        context.getSystemService(InputMethodManager::class.java)?.showSoftInput(this, 0)
+    }
+
+    override fun onCheckIsTextEditor(): Boolean = true
+
+    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
+        outAttrs.inputType = InputType.TYPE_CLASS_TEXT or
+            InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or
+            InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or
+            EditorInfo.IME_FLAG_NO_FULLSCREEN or
+            EditorInfo.IME_ACTION_NONE
+        return TerminalInputConnection()
+    }
+
+    /**
+     * Committed text goes to the session at once; text being composed (for
+     * example with a Japanese IME) stays in the editor until committed.
+     */
+    private inner class TerminalInputConnection : BaseInputConnection(this, true) {
+        override fun commitText(text: CharSequence, newCursorPosition: Int): Boolean {
+            super.commitText(text, newCursorPosition)
+            flush()
+            return true
+        }
+
+        override fun finishComposingText(): Boolean {
+            super.finishComposingText()
+            flush()
+            return true
+        }
+
+        override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+            val e = editable
+            if (e != null && getComposingSpanStart(e) >= 0) {
+                return super.deleteSurroundingText(beforeLength, afterLength)
+            }
+            repeat(beforeLength) { sendKey(Key.Backspace) }
+            repeat(afterLength) { sendKey(Key.Delete) }
+            return true
+        }
+
+        override fun sendKeyEvent(event: KeyEvent): Boolean {
+            if (event.action == KeyEvent.ACTION_DOWN) handleKey(event)
+            return true
+        }
+
+        private fun flush() {
+            val e = editable ?: return
+            if (getComposingSpanStart(e) >= 0) return
+            val text = e.toString()
+            e.clear()
+            sendText(text)
+        }
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean =
+        handleKey(event) || super.onKeyDown(keyCode, event)
+
+    /** A hardware key or a key event from the IME. */
+    private fun handleKey(event: KeyEvent): Boolean {
+        val mods = Modifiers(ctrl = event.isCtrlPressed, alt = event.isAltPressed, shift = event.isShiftPressed)
+        val key = when (event.keyCode) {
+            KeyEvent.KEYCODE_DPAD_UP -> Key.Up
+            KeyEvent.KEYCODE_DPAD_DOWN -> Key.Down
+            KeyEvent.KEYCODE_DPAD_LEFT -> Key.Left
+            KeyEvent.KEYCODE_DPAD_RIGHT -> Key.Right
+            KeyEvent.KEYCODE_MOVE_HOME -> Key.Home
+            KeyEvent.KEYCODE_MOVE_END -> Key.End
+            KeyEvent.KEYCODE_PAGE_UP -> Key.PageUp
+            KeyEvent.KEYCODE_PAGE_DOWN -> Key.PageDown
+            KeyEvent.KEYCODE_INSERT -> Key.Insert
+            KeyEvent.KEYCODE_FORWARD_DEL -> Key.Delete
+            KeyEvent.KEYCODE_ESCAPE -> Key.Escape
+            KeyEvent.KEYCODE_TAB -> Key.Tab
+            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> Key.Enter
+            KeyEvent.KEYCODE_DEL -> Key.Backspace
+            in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_F12 ->
+                Key.entries[Key.F1.ordinal + event.keyCode - KeyEvent.KEYCODE_F1]
+            else -> null
+        }
+        if (key != null) {
+            sendKey(key, mods)
+            return true
+        }
+        val metaWithoutCtrlAlt = event.metaState and
+            (KeyEvent.META_CTRL_MASK or KeyEvent.META_ALT_MASK).inv()
+        val ch = event.getUnicodeChar(metaWithoutCtrlAlt)
+        if (ch == 0 || ch and KeyCharacterMapCombining != 0) return false
+        val text = String(Character.toChars(ch))
+        if (mods.ctrl || mods.alt) {
+            val sticky = takeModifiers()
+            send(KeyEncoder.text(text, Modifiers(ctrl = mods.ctrl || sticky.ctrl, alt = mods.alt || sticky.alt)))
+        } else {
+            sendText(text)
+        }
+        return true
+    }
+
+    // ---------------------------------------------------------------- touch
+
+    private val gestures = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
+        override fun onSingleTapUp(e: MotionEvent): Boolean {
+            showKeyboard()
+            return true
+        }
+
+        override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
+            val s = session ?: return false
+            scrollAccum -= dy
+            val lines = (scrollAccum / cellH).toInt()
+            if (lines != 0) {
+                scrollAccum -= lines * cellH
+                val now = (frame?.viewOffset ?: 0u).toInt()
+                s.scrollTo(max(0, now + lines).toUInt())
+                requestFrame()
+            }
+            return true
+        }
+    })
+
+    private val scale = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScale(detector: ScaleGestureDetector): Boolean {
+            fontSizeSp = (fontSizeSp * detector.scaleFactor).coerceIn(MIN_FONT_SP, MAX_FONT_SP)
+            updateMetrics()
+            updateGrid(width, height)
+            invalidate()
+            return true
+        }
+    })
+
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        scale.onTouchEvent(event)
+        if (!scale.isInProgress) gestures.onTouchEvent(event)
+        return true
+    }
+
+    // ---------------------------------------------------------------- layout
+
+    private fun updateMetrics() {
+        paint.textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, fontSizeSp, density)
+        val fm = paint.fontMetrics
+        cellW = paint.measureText("M")
+        cellH = fm.descent - fm.ascent + fm.leading
+        ascent = -fm.ascent
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        updateGrid(w, h)
+    }
+
+    private fun updateGrid(w: Int, h: Int) {
+        if (w <= 0 || h <= 0) return
+        val c = max(1, (w / cellW).toInt())
+        val r = max(1, (h / cellH).toInt())
+        if (c != cols || r != rows) {
+            cols = c
+            rows = r
+            session?.resize(c.toUInt(), r.toUInt())
+            onGridSize?.invoke(c, r)
+            requestFrame()
+        }
+    }
+
+    // ---------------------------------------------------------------- drawing
+
+    override fun onDraw(canvas: Canvas) {
+        for ((r, spans) in lines.withIndex()) {
+            val top = r * cellH
+            for (span in spans) drawSpan(canvas, span, top)
+        }
+        drawCursor(canvas)
+    }
+
+    private fun color(c: TermColor, default: Int, bold: Boolean): Int = when (c) {
+        is TermColor.Default -> default
+        // Bold makes the eight basic colors bright, as xterm does.
+        is TermColor.Indexed -> Palette.indexed(c.index.toInt().let { if (bold && it < 8) it + 8 else it })
+        is TermColor.Rgb -> Palette.rgb(c.r.toInt(), c.g.toInt(), c.b.toInt())
+    }
+
+    private fun drawSpan(canvas: Canvas, span: Span, top: Float) {
+        var fg = color(span.fg, Palette.DEFAULT_FG, span.bold)
+        var bg = color(span.bg, Palette.DEFAULT_BG, false)
+        if (span.inverse) fg = bg.also { bg = fg }
+        val x = span.col.toInt() * cellW
+        val w = span.width.toInt() * cellW
+        if (bg != Palette.DEFAULT_BG) {
+            fill.color = bg
+            canvas.drawRect(x, top, x + w, top + cellH, fill)
+        }
+        paint.color = fg
+        if (span.dim) paint.alpha = 0x99
+        paint.isFakeBoldText = span.bold
+        paint.textSkewX = if (span.italic) -0.25f else 0f
+        paint.isUnderlineText = span.underline
+        val baseline = top + ascent
+        val text = span.text
+        if (text.length == span.width.toInt()) {
+            canvas.drawText(text, x, baseline, paint)
+        } else {
+            // A single non-ASCII character: fit it into its cells.
+            val measured = paint.measureText(text)
+            if (measured > w && measured > 0f) {
+                canvas.save()
+                canvas.scale(w / measured, 1f, x, baseline)
+                canvas.drawText(text, x, baseline, paint)
+                canvas.restore()
+            } else {
+                canvas.drawText(text, x + (w - measured) / 2, baseline, paint)
+            }
+        }
+    }
+
+    private fun drawCursor(canvas: Canvas) {
+        val f = frame ?: return
+        if (!f.cursorVisible) return
+        val x = f.cursorCol.toInt() * cellW
+        val y = f.cursorRow.toInt() * cellH
+        fill.color = Palette.CURSOR
+        if (hasFocus()) {
+            fill.alpha = 0x80
+            fill.style = Paint.Style.FILL
+        } else {
+            fill.style = Paint.Style.STROKE
+            fill.strokeWidth = 2f
+        }
+        canvas.drawRect(x, y, x + cellW, y + cellH, fill)
+        fill.style = Paint.Style.FILL
+        fill.alpha = 0xFF
+    }
+
+    private companion object {
+        const val MIN_FONT_SP = 8f
+        const val MAX_FONT_SP = 32f
+        /** `KeyCharacterMap.COMBINING_ACCENT`: a dead key, not a character. */
+        const val KeyCharacterMapCombining = 0x80000000.toInt()
+    }
+}
