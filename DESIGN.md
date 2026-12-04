@@ -54,7 +54,7 @@ A session groups related work (one project, say). It holds windows (tabs), and e
 2. Fast, lossless resume after disconnect (scrollback + current screen restored).
 3. Tolerate mobile network conditions: high latency, packet loss, IP changes.
 4. Multiple sessions per agent; multiple devices per user.
-5. Secure by default by reusing SSH: no new network-facing service, no passwords stored by comlink.
+5. Secure by default by reusing SSH: no new network-facing service. Secrets kept by the app (keys, passwords) are encrypted under Android Keystore.
 6. Activity detection: know which sessions are working, waiting for the user, or done.
 7. Rust for the agent and for shared client logic.
 8. **No telemetry.** No analytics, crash reporting, usage tracking or "phone home" of any kind, in the agent or the app. Nothing is sent anywhere except to the user's own server.
@@ -403,8 +403,8 @@ The client uses russh's defaults with these restrictions:
 
 - The app generates an Ed25519 key pair per device. The private key is stored encrypted with an AES key held in Android Keystore (Keystore itself does not support Ed25519 on all API levels).
 - The app shows the public key in OpenSSH format (copy / share / QR) for the user to add to `~/.ssh/authorized_keys` on the server.
-- Optional: importing an existing private key (with passphrase).
-- Password authentication is not supported (no password storage).
+- Importing existing private keys: pasted as text (OpenSSH or PEM). A passphrase is used once to decrypt the key; the key is then stored like the device key, encrypted with the Keystore AES key, and the passphrase is not kept. Each host uses the device key, one imported key, or none.
+- Password authentication: optional per host, tried after the key. The `password` method first, then `keyboard-interactive` with the password as the answer to hidden prompts (servers that leave passwords to PAM). The password is stored encrypted with the same Keystore AES key, so that reconnects need no input. Unlike a key, a stolen phone's password cannot be revoked per device on the server; prefer keys.
 - Revocation: remove the line from `authorized_keys`. The key comment includes the device name to make this easy.
 
 ### 7.3 Agent hardening

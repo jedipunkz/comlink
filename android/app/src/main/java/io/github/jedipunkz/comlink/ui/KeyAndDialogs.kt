@@ -7,6 +7,9 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -15,7 +18,9 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -31,9 +36,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import io.github.jedipunkz.comlink.ComlinkApp
 import io.github.jedipunkz.comlink.conn.Connections
+import io.github.jedipunkz.comlink.data.ImportedKey
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -46,6 +54,12 @@ fun KeyScreen(app: ComlinkApp, onBack: () -> Unit) {
     var publicKey by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var confirmRegenerate by remember { mutableStateOf(false) }
+    val imported by app.keys.keys.collectAsState()
+    var deleting by remember { mutableStateOf<ImportedKey?>(null) }
+    var newName by remember { mutableStateOf("") }
+    var newKey by remember { mutableStateOf("") }
+    var passphrase by remember { mutableStateOf("") }
+    var importError by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
             runCatching { app.deviceKey.publicKey() }
@@ -56,7 +70,7 @@ fun KeyScreen(app: ComlinkApp, onBack: () -> Unit) {
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Device key") },
+                title = { Text("Keys") },
                 navigationIcon = {
                     IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
                 },
@@ -64,9 +78,10 @@ fun KeyScreen(app: ComlinkApp, onBack: () -> Unit) {
         },
     ) { padding ->
         Column(
-            Modifier.padding(padding).padding(16.dp).fillMaxWidth(),
+            Modifier.padding(padding).verticalScroll(rememberScrollState()).padding(16.dp).fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            Text("Device key", style = androidx.compose.material3.MaterialTheme.typography.titleMedium)
             Text("Add this line to ~/.ssh/authorized_keys on each server. The private key never leaves this device; it is encrypted with a key held in Android Keystore.")
             publicKey?.let { SelectionContainer { Text(it, fontFamily = FontFamily.Monospace) } }
             error?.let { Text("Cannot read the key: $it") }
@@ -89,7 +104,64 @@ fun KeyScreen(app: ComlinkApp, onBack: () -> Unit) {
             OutlinedButton(onClick = { confirmRegenerate = true }, modifier = Modifier.fillMaxWidth()) {
                 Text("Generate a new key")
             }
+
+            HorizontalDivider()
+            Text("Imported keys", style = androidx.compose.material3.MaterialTheme.typography.titleMedium)
+            Text("Choose one per host in the host's settings.")
+            imported.forEach { key ->
+                Text(key.name)
+                SelectionContainer { Text(key.publicKey, fontFamily = FontFamily.Monospace) }
+                OutlinedButton(onClick = { deleting = key }, modifier = Modifier.fillMaxWidth()) { Text("Delete ${key.name}") }
+            }
+
+            Text("Add a key: paste an OpenSSH or PEM private key. A passphrase is needed only once, to decrypt it; the key is then stored encrypted with a key held in Android Keystore.")
+            OutlinedTextField(newName, { newName = it }, label = { Text("Name (optional)") }, singleLine = true,
+                modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(
+                newKey, { newKey = it },
+                label = { Text("-----BEGIN OPENSSH PRIVATE KEY-----") },
+                minLines = 4,
+                textStyle = androidx.compose.ui.text.TextStyle(fontFamily = FontFamily.Monospace),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                passphrase, { passphrase = it },
+                label = { Text("Passphrase (if the key has one)") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            importError?.let { Text("Cannot import: $it") }
+            Button(
+                enabled = newKey.isNotBlank(),
+                onClick = {
+                    scope.launch {
+                        withContext(Dispatchers.IO) {
+                            runCatching { app.keys.import(newName.trim(), newKey, passphrase) }
+                        }.onSuccess {
+                            newName = ""; newKey = ""; passphrase = ""; importError = null
+                        }.onFailure { importError = it.message ?: it.toString() }
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Import key") }
         }
+    }
+    deleting?.let { key ->
+        AlertDialog(
+            onDismissRequest = { deleting = null },
+            title = { Text("Delete ${key.name}?") },
+            text = { Text("Hosts that use this key will not connect until another key or a password is chosen.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    deleting = null
+                    app.keys.delete(key.id)
+                    app.hosts.hosts.value.filter { it.keyId == key.id }.forEach { app.connections.close(it.id) }
+                }) { Text("Delete") }
+            },
+            dismissButton = { TextButton(onClick = { deleting = null }) { Text("Cancel") } },
+        )
     }
     if (confirmRegenerate) {
         AlertDialog(

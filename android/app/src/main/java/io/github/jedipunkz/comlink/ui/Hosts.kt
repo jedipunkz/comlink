@@ -1,6 +1,10 @@
 package io.github.jedipunkz.comlink.ui
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -22,6 +26,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -31,13 +37,18 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import io.github.jedipunkz.comlink.ComlinkApp
 import io.github.jedipunkz.comlink.data.DEFAULT_AGENT_COMMAND
 import io.github.jedipunkz.comlink.data.DEFAULT_PORT
+import io.github.jedipunkz.comlink.data.DEVICE_KEY
 import io.github.jedipunkz.comlink.data.Host
+import io.github.jedipunkz.comlink.data.NO_KEY
+import io.github.jedipunkz.comlink.data.Sealer
 import java.util.UUID
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -54,7 +65,7 @@ fun HostListScreen(
             TopAppBar(
                 title = { Text("Hosts") },
                 actions = {
-                    IconButton(onClick = onDeviceKey) { Icon(Icons.Filled.Lock, "Device key") }
+                    IconButton(onClick = onDeviceKey) { Icon(Icons.Filled.Lock, "Keys") }
                 },
             )
         },
@@ -94,8 +105,14 @@ fun HostEditScreen(app: ComlinkApp, hostId: String?, onDone: () -> Unit) {
     var port by remember { mutableStateOf((existing?.port ?: DEFAULT_PORT).toString()) }
     var user by remember { mutableStateOf(existing?.user.orEmpty()) }
     var agent by remember { mutableStateOf(existing?.agentCommand ?: DEFAULT_AGENT_COMMAND) }
+    val imported by app.keys.keys.collectAsState()
+    var keyId by remember { mutableStateOf(existing?.keyId ?: DEVICE_KEY) }
+    // Empty: keep the saved password (if any).
+    var password by remember { mutableStateOf("") }
+    var savedPassword by remember { mutableStateOf(existing?.sealedPassword) }
     val portNumber = port.toIntOrNull()?.takeIf { it in 1..65535 }
-    val valid = hostname.isNotBlank() && user.isNotBlank() && portNumber != null && agent.isNotBlank()
+    val hasAuth = keyId != NO_KEY || password.isNotEmpty() || savedPassword != null
+    val valid = hostname.isNotBlank() && user.isNotBlank() && portNumber != null && agent.isNotBlank() && hasAuth
 
     Scaffold(
         topBar = {
@@ -108,7 +125,7 @@ fun HostEditScreen(app: ComlinkApp, hostId: String?, onDone: () -> Unit) {
         },
     ) { padding ->
         Column(
-            Modifier.padding(padding).padding(16.dp).fillMaxWidth(),
+            Modifier.padding(padding).verticalScroll(rememberScrollState()).padding(16.dp).fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             OutlinedTextField(label, { label = it }, label = { Text("Name (optional)") }, singleLine = true,
@@ -122,6 +139,31 @@ fun HostEditScreen(app: ComlinkApp, hostId: String?, onDone: () -> Unit) {
                 modifier = Modifier.fillMaxWidth())
             OutlinedTextField(agent, { agent = it }, label = { Text("Agent command") }, singleLine = true,
                 modifier = Modifier.fillMaxWidth())
+
+            Text("Key (tried first)")
+            val choices = listOf(DEVICE_KEY to "Device key") + imported.map { it.id to it.name } + (NO_KEY to "No key")
+            // A deleted imported key shows as none selected; pick another.
+            choices.forEach { (id, name) ->
+                Row(
+                    Modifier.fillMaxWidth().selectable(selected = keyId == id, onClick = { keyId = id }),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    RadioButton(selected = keyId == id, onClick = { keyId = id })
+                    Text(name)
+                }
+            }
+            OutlinedTextField(
+                password, { password = it },
+                label = { Text(if (savedPassword != null) "New password (empty: keep saved)" else "Password (optional)") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            if (savedPassword != null) {
+                TextButton(onClick = { savedPassword = null; password = "" }) { Text("Forget saved password") }
+            }
+            Text("Passwords and keys are stored encrypted with a key held in Android Keystore.")
             Button(
                 enabled = valid,
                 onClick = {
@@ -132,6 +174,8 @@ fun HostEditScreen(app: ComlinkApp, hostId: String?, onDone: () -> Unit) {
                         port = portNumber ?: DEFAULT_PORT,
                         user = user,
                         agentCommand = agent.trim(),
+                        keyId = keyId,
+                        sealedPassword = if (password.isNotEmpty()) Sealer.seal(password) else savedPassword,
                     )
                     app.connections.close(host.id)
                     app.hosts.save(host)
