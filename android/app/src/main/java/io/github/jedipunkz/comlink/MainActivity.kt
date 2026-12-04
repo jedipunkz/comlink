@@ -26,6 +26,7 @@ import androidx.navigation.navArgument
 import io.github.jedipunkz.comlink.ui.HostEditScreen
 import io.github.jedipunkz.comlink.ui.HostKeyDialog
 import io.github.jedipunkz.comlink.ui.HostListScreen
+import io.github.jedipunkz.comlink.ui.KeyAddScreen
 import io.github.jedipunkz.comlink.ui.KeyScreen
 import io.github.jedipunkz.comlink.ui.SessionsScreen
 import io.github.jedipunkz.comlink.ui.TerminalScreen
@@ -68,6 +69,9 @@ private fun ComlinkTheme(content: @Composable () -> Unit) {
     MaterialExpressiveTheme(colorScheme = colors, motionScheme = MotionScheme.expressive(), content = content)
 }
 
+/** Navigation result: ID of a key imported on "key/add". */
+private const val ADDED_KEY_ID = "addedKeyId"
+
 @Composable
 private fun App(app: ComlinkApp) {
     val nav = rememberNavController()
@@ -85,9 +89,26 @@ private fun App(app: ComlinkApp) {
             "edit?hostId={hostId}",
             arguments = listOf(navArgument("hostId") { type = NavType.StringType; nullable = true }),
         ) { entry ->
-            HostEditScreen(app, entry.arguments?.getString("hostId"), onDone = { nav.popBackStack() })
+            HostEditScreen(
+                app = app,
+                hostId = entry.arguments?.getString("hostId"),
+                onDone = { nav.popBackStack() },
+                onAddKey = { nav.navigate("key/add") },
+                addedKeyId = entry.savedStateHandle.getStateFlow<String?>(ADDED_KEY_ID, null),
+            )
         }
-        composable("key") { KeyScreen(app, onBack = { nav.popBackStack() }) }
+        composable("key") { KeyScreen(app, onBack = { nav.popBackStack() }, onAddKey = { nav.navigate("key/add") }) }
+        composable("key/add") {
+            KeyAddScreen(
+                app = app,
+                onBack = { nav.popBackStack() },
+                onImported = { id ->
+                    // The host editor, if it opened this screen, selects the key.
+                    nav.previousBackStackEntry?.savedStateHandle?.set(ADDED_KEY_ID, id)
+                    nav.popBackStack()
+                },
+            )
+        }
         composable("sessions/{hostId}", arguments = listOf(hostArg)) { entry ->
             val hostId = entry.arguments?.getString("hostId").orEmpty()
             SessionsScreen(
