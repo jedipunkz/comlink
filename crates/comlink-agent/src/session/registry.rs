@@ -28,8 +28,10 @@ use crate::state::{SavedLayout, SavedPane, SavedSession, SavedWindow, StateDir};
 const EXITED_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Written below the saved screen of a restored pane (DESIGN.md §5.6.3):
-/// leave the alternate screen, reset attributes, then a dim line.
-const RESTORED_MARK: &[u8] = b"\x1b[?1049l\x1b[0m\r\n\x1b[2m-- restored --\x1b[0m\r\n";
+/// leave the alternate screen, reset attributes, then a dim line. Mode 47,
+/// not 1049: leaving 1049 also restores a saved cursor, (0, 0) if none, and
+/// the mark would overwrite the second line.
+const RESTORED_MARK: &[u8] = b"\x1b[?47l\x1b[0m\r\n\x1b[2m-- restored --\x1b[0m\r\n";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ManagerError {
@@ -909,5 +911,38 @@ impl Skeleton {
             panes: infos,
             active_window: self.active_window,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::core::CoreInit;
+
+    fn restored(output: &[u8]) -> String {
+        let mut old = PaneCore::new(40, 5, 1024, 10);
+        old.push(output);
+        let mut screen = old.snapshot().data;
+        screen.extend_from_slice(RESTORED_MARK);
+        let init = CoreInit {
+            screen: Some(screen),
+            ..Default::default()
+        };
+        let mut c = PaneCore::with_init(40, 5, 1024, 10, init);
+        String::from_utf8_lossy(&c.snapshot().data).into_owned()
+    }
+
+    #[test]
+    fn restored_mark_goes_below_the_saved_screen() {
+        let text = restored(b"$ cmd\r\nout\r\n$ ");
+        let (screen, mark) = (text.find("out").unwrap(), text.find("restored").unwrap());
+        assert!(screen < mark, "{text:?}");
+        // A full-screen program's screen is left; the new shell starts on
+        // the main screen.
+        let text = restored(b"main\r\n\x1b[?1049hfull screen");
+        assert!(
+            !text.contains("full screen") && text.contains("restored"),
+            "{text:?}"
+        );
     }
 }
