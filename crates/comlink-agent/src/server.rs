@@ -4,13 +4,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use comlink_proto::frame::{MAX_FRAME, read_frame, write_frame};
+use comlink_proto::frame::{MAX_FRAME, encode_frame, read_frame};
 use comlink_proto::{
     ChannelId, ClientMsg, ErrorBody, ErrorCode, Limits, PROTOCOL_VERSION, Reply, Request,
-    RequestId, ServerMsg, decode, encode,
+    RequestId, ServerMsg, decode,
 };
 use nix::unistd::Uid;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -26,6 +26,8 @@ const OUTPUT_CHUNK: usize = 64 * 1024;
 pub const MAX_INPUT: usize = 64 * 1024;
 /// Outbound queue per connection (messages).
 const OUT_QUEUE: usize = 1024;
+/// Read and write buffer of a client connection.
+const IO_BUF: usize = 64 * 1024;
 /// Optional message families this agent implements (none yet; M5 adds
 /// "activity").
 const FEATURES: &[&str] = &[];
@@ -100,19 +102,30 @@ pub async fn handle_connection<S>(stream: S, manager: Arc<SessionManager>) -> an
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
-    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (reader, writer) = tokio::io::split(stream);
+    let mut reader = BufReader::with_capacity(IO_BUF, reader);
+    let mut writer = BufWriter::with_capacity(IO_BUF, writer);
     let (out_tx, mut out_rx) = mpsc::channel::<ServerMsg>(OUT_QUEUE);
 
+    // Frames queued together are written together: flush only once the
+    // queue is empty (#8).
     let writer_task = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
-            let bytes = match encode(&msg) {
-                Ok(b) => b,
-                Err(e) => {
-                    tracing::error!(error = %e, "encode failed");
-                    continue;
+        'conn: while let Some(mut msg) = out_rx.recv().await {
+            loop {
+                match encode_frame(&msg) {
+                    Ok(frame) => {
+                        if writer.write_all(&frame).await.is_err() {
+                            break 'conn;
+                        }
+                    }
+                    Err(e) => tracing::error!(error = %e, "encode failed"),
                 }
-            };
-            if write_frame(&mut writer, &bytes).await.is_err() {
+                match out_rx.try_recv() {
+                    Ok(next) => msg = next,
+                    Err(_) => break,
+                }
+            }
+            if writer.flush().await.is_err() {
                 break;
             }
         }

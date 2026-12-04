@@ -242,6 +242,8 @@ pub enum ErrorCode {
 pub enum CodecError {
     #[error("encode/decode failed: {0}")]
     Postcard(#[from] postcard::Error),
+    #[error("message of {0} bytes exceeds the frame limit")]
+    TooLarge(usize),
 }
 
 pub fn encode<T: Serialize>(msg: &T) -> Result<Vec<u8>, CodecError> {

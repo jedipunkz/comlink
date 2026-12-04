@@ -20,6 +20,10 @@ vt100 = "0.18.1"
 
 [dev-dependencies]
 comlink-core = { path = "../comlink-core" }
-nix = { version = "0.32.0", features = ["signal", "user", "fs", "process", "socket"] }
+nix = { version = "0.32.0", features = ["signal", "user", "fs", "process", "socket", "resource"] }
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["full", "test-util"] }
+
+[[bench]]
+name = "throughput"
+harness = false

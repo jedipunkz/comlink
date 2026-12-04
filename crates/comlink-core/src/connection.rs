@@ -2,12 +2,12 @@ use std::any::Any;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use comlink_proto::frame::{read_frame, write_frame};
+use comlink_proto::frame::{encode_frame, read_frame};
 use comlink_proto::{
     ClientMsg, ErrorBody, ErrorCode, Limits, PROTOCOL_VERSION, Reply, Request, RequestId,
-    ServerMsg, decode, encode,
+    ServerMsg, decode,
 };
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 
 use crate::ssh::{self, SshConfig};
 
@@ -98,22 +98,37 @@ impl Endpoint {
 
 type Reader = Box<dyn AsyncRead + Send + Unpin>;
 type Writer = Box<dyn AsyncWrite + Send + Unpin>;
+/// Read and write buffer of a connection.
+const IO_BUF: usize = 64 * 1024;
 /// Keeps transport resources (SSH session, child process) alive.
 type Keepalive = Arc<dyn Any + Send + Sync>;
 
 pub struct ConnSender {
-    w: Writer,
+    w: BufWriter<Writer>,
     _keep: Keepalive,
 }
 
 pub struct ConnReceiver {
-    r: Reader,
+    r: BufReader<Reader>,
     _keep: Keepalive,
 }
 
 impl ConnSender {
+    /// Send `msg` now.
     pub async fn send(&mut self, msg: &ClientMsg) -> Result<(), Error> {
-        write_frame(&mut self.w, &encode(msg)?).await?;
+        self.queue(msg).await?;
+        self.flush().await
+    }
+
+    /// Buffer `msg`; it is sent by [`flush`](Self::flush) or once the buffer
+    /// fills. Lets a burst of messages go out in one write (#8).
+    pub async fn queue(&mut self, msg: &ClientMsg) -> Result<(), Error> {
+        self.w.write_all(&encode_frame(msg)?).await?;
+        Ok(())
+    }
+
+    pub async fn flush(&mut self) -> Result<(), Error> {
+        self.w.flush().await?;
         Ok(())
     }
 
@@ -230,10 +245,13 @@ impl Connection {
         command: String,
     ) -> Result<Self, Error> {
         let mut tx = ConnSender {
-            w,
+            w: BufWriter::with_capacity(IO_BUF, w),
             _keep: Arc::clone(&keep),
         };
-        let mut rx = ConnReceiver { r, _keep: keep };
+        let mut rx = ConnReceiver {
+            r: BufReader::with_capacity(IO_BUF, r),
+            _keep: keep,
+        };
         let closed = |e: Error| match e {
             Error::Closed => Error::ClosedDuringHandshake {
                 command: command.clone(),
