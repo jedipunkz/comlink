@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="ic_launcher_background">#FF0B3D2E</color>
-    <color name="ic_launcher_foreground">#FFA6F4C5</color>
+    <!-- The art's edge color, behind the foreground's margin. -->
+    <color name="ic_launcher_background">#FF59336D</color>
 </resources>
