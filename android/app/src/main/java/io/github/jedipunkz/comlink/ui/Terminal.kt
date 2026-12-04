@@ -17,11 +17,12 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ToggleButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -250,18 +251,18 @@ private fun PaneBar(session: SessionSummary, shown: String?, onSelect: (String) 
 
 /** The extra key row (DESIGN.md §4.4). Ctrl and Alt apply to the next key. */
 @Composable
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 private fun ExtraKeys(view: TerminalView, ctrl: Boolean, alt: Boolean, ime: Boolean) {
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(4.dp)) {
         @Composable
         fun key(label: String, onClick: () -> Unit) =
             OutlinedButton(onClick = onClick, modifier = Modifier.padding(horizontal = 2.dp)) { Text(label) }
 
+        // Expressive toggle: the shape morphs when it turns on.
         @Composable
         fun toggle(label: String, on: Boolean, onClick: () -> Unit) =
-            if (on) {
-                FilledTonalButton(onClick = onClick, modifier = Modifier.padding(horizontal = 2.dp)) { Text(label) }
-            } else {
-                key(label, onClick)
+            ToggleButton(checked = on, onCheckedChange = { onClick() }, modifier = Modifier.padding(horizontal = 2.dp)) {
+                Text(label)
             }
 
         // Direct key input (A) or IME input for Japanese (あ).
