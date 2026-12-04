@@ -5,6 +5,7 @@
 //! exec channel whose stdin/stdout carry the comlink protocol.
 
 use std::any::Any;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -110,21 +111,86 @@ pub struct KnownHostsFile {
 }
 
 impl HostKeyStore for KnownHostsFile {
+    /// Any recorded key for `host:port` that differs from `key` counts as
+    /// `Changed`, whatever its algorithm. (`russh::keys::check_known_hosts_path`
+    /// only compares keys of the same algorithm, which would let a
+    /// man-in-the-middle offering another key type downgrade a known host to
+    /// a first-connection prompt.)
     fn check(&self, host: &str, port: u16, key: &PublicKey) -> Result<HostKeyStatus, String> {
         if !self.path.exists() {
             return Ok(HostKeyStatus::Unknown);
         }
-        match russh::keys::check_known_hosts_path(host, port, key, &self.path) {
-            Ok(true) => Ok(HostKeyStatus::Known),
-            Ok(false) => Ok(HostKeyStatus::Unknown),
-            Err(russh::keys::Error::KeyChanged { .. }) => Ok(HostKeyStatus::Changed),
-            Err(e) => Err(format!("{}: {e}", self.path.display())),
-        }
+        let recorded = russh::keys::known_hosts::known_host_keys_path(host, port, &self.path)
+            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        Ok(classify(recorded.iter().map(|(_, k)| k), key))
     }
 
     fn learn(&self, host: &str, port: u16, key: &PublicKey) -> Result<(), String> {
+        let err = |e: &dyn std::fmt::Display| format!("{}: {e}", self.path.display());
+        // The host list is private: directory 0700, file 0600.
+        if let Some(parent) = self.path.parent() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .map_err(|e| err(&e))?;
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&self.path)
+            .map_err(|e| err(&e))?;
         russh::keys::known_hosts::learn_known_hosts_path(host, port, key, &self.path)
-            .map_err(|e| format!("{}: {e}", self.path.display()))
+            .map_err(|e| err(&e))
+    }
+}
+
+fn classify<'a>(
+    recorded: impl Iterator<Item = &'a PublicKey>,
+    offered: &PublicKey,
+) -> HostKeyStatus {
+    let mut any = false;
+    for k in recorded {
+        if k == offered {
+            return HostKeyStatus::Known;
+        }
+        any = true;
+    }
+    if any {
+        HostKeyStatus::Changed
+    } else {
+        HostKeyStatus::Unknown
+    }
+}
+
+/// Algorithms offered to the server. Same as russh's defaults minus
+/// SHA-1 based `ssh-rsa` host key signatures (disabled by default in
+/// OpenSSH since 8.8) and minus compression, which comlink does not need.
+fn preferred_algorithms() -> russh::Preferred {
+    use russh::keys::{Algorithm, EcdsaCurve};
+    use std::borrow::Cow;
+    russh::Preferred {
+        key: Cow::Owned(vec![
+            Algorithm::Ed25519,
+            Algorithm::Ecdsa {
+                curve: EcdsaCurve::NistP256,
+            },
+            Algorithm::Ecdsa {
+                curve: EcdsaCurve::NistP384,
+            },
+            Algorithm::Ecdsa {
+                curve: EcdsaCurve::NistP521,
+            },
+            Algorithm::Rsa {
+                hash: Some(HashAlg::Sha512),
+            },
+            Algorithm::Rsa {
+                hash: Some(HashAlg::Sha256),
+            },
+        ]),
+        compression: Cow::Borrowed(&[russh::compression::NONE]),
+        ..russh::Preferred::DEFAULT
     }
 }
 
@@ -251,6 +317,7 @@ pub async fn open(
     let config = Arc::new(client::Config {
         keepalive_interval: Some(KEEPALIVE_INTERVAL),
         keepalive_max: KEEPALIVE_MAX,
+        preferred: preferred_algorithms(),
         ..Default::default()
     });
     let handler = ClientHandler {
@@ -350,4 +417,73 @@ pub fn default_identity_files() -> Vec<PathBuf> {
         .map(|n| ssh.join(n))
         .filter(|p| p.exists())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ED25519_A: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+    const ED25519_B: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBkSA2rZ9Kz8xgNVoLCmqFJCYwuj0GRFVYXnZtmC+Pbo";
+    const ECDSA: &str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEHYHmbg+jlVT+8LUuO62SBU7DWubs7YBn7dXCxhgwE9AJn8ClYaB71ySaJLhhfMCB4Ac5t40YCNhe8IvwsfVrk=";
+
+    fn key(s: &str) -> PublicKey {
+        PublicKey::from_openssh(s).unwrap()
+    }
+
+    fn store_with(lines: &str) -> (tempfile::TempDir, KnownHostsFile) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known_hosts");
+        std::fs::write(&path, lines).unwrap();
+        (dir, KnownHostsFile { path })
+    }
+
+    #[test]
+    fn same_key_is_known_other_key_same_type_is_changed() {
+        let (_d, s) = store_with(&format!("[h]:2222 {ED25519_A}\n"));
+        assert_eq!(
+            s.check("h", 2222, &key(ED25519_A)).unwrap(),
+            HostKeyStatus::Known
+        );
+        assert_eq!(
+            s.check("h", 2222, &key(ED25519_B)).unwrap(),
+            HostKeyStatus::Changed
+        );
+        assert_eq!(
+            s.check("other", 2222, &key(ED25519_B)).unwrap(),
+            HostKeyStatus::Unknown
+        );
+        assert_eq!(
+            s.check("h", 22, &key(ED25519_B)).unwrap(),
+            HostKeyStatus::Unknown
+        );
+    }
+
+    #[test]
+    fn key_of_another_algorithm_is_changed_not_unknown() {
+        let (_d, s) = store_with(&format!("[h]:2222 {ED25519_A}\n"));
+        assert_eq!(
+            s.check("h", 2222, &key(ECDSA)).unwrap(),
+            HostKeyStatus::Changed
+        );
+    }
+
+    #[test]
+    fn learn_creates_private_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let s = KnownHostsFile {
+            path: dir.path().join("sub/known_hosts"),
+        };
+        s.learn("h", 2222, &key(ED25519_A)).unwrap();
+        assert_eq!(
+            s.check("h", 2222, &key(ED25519_A)).unwrap(),
+            HostKeyStatus::Known
+        );
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&s.path), 0o600);
+        assert_eq!(mode(s.path.parent().unwrap()), 0o700);
+    }
 }
