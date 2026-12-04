@@ -1,6 +1,6 @@
 # comlink — Design Document
 
-Status: Draft v0.3 (M1/M2 implemented, see §16)
+Status: Draft v0.3 (M1/M2 implemented, see §17)
 Date: 2026-12-04
 
 Changes from v0.2:
@@ -10,6 +10,7 @@ Changes from v0.2:
 - New: sessions survive agent restarts via per-session holder processes (§5.6).
 - New: clipboard integration via OSC 52 (§9).
 - New: explicit no-telemetry, self-hosted policy (§2.1).
+- New: scripting interface for scripts and AI agents (§10).
 
 ## 1. Overview
 
@@ -57,7 +58,7 @@ Core properties:
 - Replacing SSH for general use (no port forwarding, no SFTP, no X11).
 - iOS or desktop GUI clients (the Rust core keeps this possible later).
 - Multi-user agent (one agent runs as one Unix user).
-- Local-echo prediction (mosh-style). Considered for a later version (see §13).
+- Local-echo prediction (mosh-style). Considered for a later version (see §14).
 - Keeping processes alive across an OS reboot (impossible for a userspace tool; see §5.6.4).
 - Built-in VPN or overlay network support. comlink works over any network that can reach sshd.
 
@@ -213,7 +214,7 @@ Clients connected through the old daemon see their connection drop and reconnect
 
 #### 5.6.4 Interaction with systemd and reboots
 
-- With a systemd user unit, the default `KillMode=control-group` would kill holders when the daemon is stopped. The daemon therefore starts each holder in its own transient scope (`systemd-run --user --scope`) when systemd is available, else it uses `setsid()` only. The shipped unit file sets `KillMode=process` as an extra safeguard. Needs testing on target distributions (open question §15).
+- With a systemd user unit, the default `KillMode=control-group` would kill holders when the daemon is stopped. The daemon therefore starts each holder in its own transient scope (`systemd-run --user --scope`) when systemd is available, else it uses `setsid()` only. The shipped unit file sets `KillMode=process` as an extra safeguard. Needs testing on target distributions (open question §16).
 - Upgrading the binary on disk does not affect running holders (they keep the old executable inode). New sessions use the new binary.
 - An OS reboot ends all processes. Out of scope for v1 (§2.2). Possible later extension: holders periodically save a snapshot and the working directory, and after reboot the session list shows "ended by reboot" with the last screen and a "start a new shell in the same directory" action.
 
@@ -336,7 +337,7 @@ Each session has an activity state, maintained by its holder:
 
 The holder's VT parser extracts these from PTY output (vt100 `Callbacks`: `unhandled_osc`, `audible_bell`). Listed by priority:
 
-1. **Explicit comlink state**, for programs and AI agents that want to report precisely: `OSC 7737 ; state=<working|waiting|done> [; msg=<text>] ST`. The number 7737 is chosen to avoid known OSC codes; to be re-checked before release (open question §15).
+1. **Explicit comlink state**, for programs and AI agents that want to report precisely: `OSC 7737 ; state=<working|waiting|done> [; msg=<text>] ST`. The number 7737 is chosen to avoid known OSC codes; to be re-checked before release (open question §16).
 2. **Shell integration (OSC 133)**, the de facto standard also used by other terminals:
    - `OSC 133;A` prompt start → `Idle` (or `Done` if a command just ended)
    - `OSC 133;C` command start → `Working`
@@ -344,7 +345,7 @@ The holder's VT parser extracts these from PTY output (vt100 `Callbacks`: `unhan
    - Optional command text via `OSC 633;E;<cmd>` style extension or the comlink snippet's own `OSC 7737;cmd=<text>`.
 3. **Notifications**: `OSC 9 ; <body>` and `OSC 777 ; notify ; <title> ; <body>` → `Notification` event (rate limited: 1 per session per 5 s).
 4. **Bell** (`BEL` outside an OSC) → `Notification` with body "Bell" (rate limited as above).
-5. **Heuristic for `WaitingInput`** (Linux only): while `Working`, if there has been no output for 3 s and the PTY's foreground process group (`tcgetpgrp`) has a process blocked reading the terminal (`/proc/<pid>/wchan` is `n_tty_read` or `wait_woken`), set `WaitingInput`. Checked every 1 s while `Working`. Accuracy needs verification (open question §15). Disabled where `/proc` is unavailable.
+5. **Heuristic for `WaitingInput`** (Linux only): while `Working`, if there has been no output for 3 s and the PTY's foreground process group (`tcgetpgrp`) has a process blocked reading the terminal (`/proc/<pid>/wchan` is `n_tty_read` or `wait_woken`), set `WaitingInput`. Checked every 1 s while `Working`. Accuracy needs verification (open question §16). Disabled where `/proc` is unavailable.
 
 Shell integration: `comlink-agent shell-init <bash|zsh|fish>` prints a snippet that emits OSC 133 (and command text). The user adds `eval "$(comlink-agent shell-init bash)"` to their rc file. Automatic injection is not done in v1 (modifying user shells silently is surprising).
 
@@ -360,7 +361,7 @@ Shell integration: `comlink-agent shell-init <bash|zsh|fish>` prints a snippet t
 - System notification when a session enters `WaitingInput`, enters `Done` after running longer than a threshold (default 10 s), or emits a `Notification`. Tapping opens that session.
 - Per-host and per-session notification settings (all / waiting only / off).
 - Background delivery in v1: a foreground service keeps one SSH connection per watched host with `WatchActivity` enabled. Shown as a persistent notification ("Watching 2 hosts"). The user can stop it. When the app is killed or the service is stopped, no notifications arrive; the sessions keep running.
-- Push delivery while the app is not running is not in v1. Options compatible with the self-hosted goal are listed in §15. Google FCM is excluded because it requires a Google-operated service and a Firebase project.
+- Push delivery while the app is not running is not in v1. Options compatible with the self-hosted goal are listed in §16. Google FCM is excluded because it requires a Google-operated service and a Firebase project.
 
 ## 9. Clipboard Integration
 
@@ -382,7 +383,54 @@ Shell integration: `comlink-agent shell-init <bash|zsh|fish>` prints a snippet t
 - Images and rich text.
 - Syncing a remote system clipboard (X11/Wayland) without OSC 52.
 
-## 10. Configuration
+## 10. Scripting Interface
+
+Scripts and AI agents can drive sessions through `comlink-cli`, without screen scraping a terminal window. Comparable to `tmux send-keys` / `capture-pane`, with exit codes and activity states.
+
+### 10.1 Targets
+
+- On the server itself: the CLI connects directly to `daemon.sock` (no SSH). This is the main use case: an AI agent or a script on the dev box starting and observing jobs that the user can then watch from the phone.
+- From another machine: the same commands with `--ssh user@host[:port]`.
+
+### 10.2 Sessions are addressed by ID or label
+
+`CreateSession` takes an optional `label`. Labels are unique among sessions that have not been removed; creating a session with a label in use fails with `LabelInUse`. Every command below accepts an ID or a label.
+
+### 10.3 Commands
+
+| Command | Behavior | Exit status |
+|---|---|---|
+| `comlink run [--label L] [--wait] -- CMD ARGS...` | Create a session running `CMD` (not a shell). Prints the session ID. With `--wait`, behaves like `run` + `wait`. | 0 on creation, or the command's exit code with `--wait` |
+| `comlink wait TARGET [--timeout SECS] [--until exit\|done\|waiting]` | Block until the session exits (default), a command finishes (`done`, needs shell integration), or the session waits for input. | Session/command exit code; 124 on timeout |
+| `comlink capture TARGET [-b] [--lines N] [--ansi]` | Print the visible screen; `-b` adds scrollback; `--ansi` keeps colors as escape sequences. | 0 |
+| `comlink send TARGET [--enter] [TEXT...]` | Send `TEXT` (or stdin if no text) as input; `--enter` appends `\r`. `--key NAME` sends named keys (`Enter`, `C-c`, `Up`, `Esc`, ...). | 0 |
+| `comlink events [TARGET] [--json]` | Stream activity changes, notifications and exits as they happen (JSON lines with `--json`). | Runs until interrupted |
+| `comlink list --json` | Machine-readable session list including activity. | 0 |
+
+Example:
+
+```sh
+comlink run --label tests -- make test
+comlink wait tests; echo $?
+comlink capture -b tests | grep -- '--- FAIL'
+```
+
+### 10.4 Protocol additions
+
+| Message | Direction | Purpose |
+|---|---|---|
+| `CreateSession.label` | C → A | Optional label |
+| `Capture { target, scrollback, max_lines, ansi }` | C → A | Request screen text |
+| `Captured { session_id, text }` | A → C | Reply |
+| `Resolve { target }` / `Resolved { session_id }` | both | Label → ID lookup |
+
+`wait` and `events` are built on `WatchActivity` (§8.3), which also reports exits of sessions that are not attached. `send` uses `Input`.
+
+### 10.5 Not adopted
+
+- An embedded scripting language (e.g. Lua). Shell scripts calling the CLI are enough for v1.
+
+## 11. Configuration
 
 `~/.config/comlink/agent.toml` (all optional):
 
@@ -406,7 +454,7 @@ max_bytes = 1048576
 
 App-side per-host settings: hostname, SSH port, username, key, agent command, clipboard policy, notification policy.
 
-## 11. Error Handling and Edge Cases
+## 12. Error Handling and Edge Cases
 
 | Case | Behavior |
 |---|---|
@@ -424,7 +472,7 @@ App-side per-host settings: hostname, SSH port, username, key, agent command, cl
 | Protocol version mismatch | `Error { code: VersionMismatch }`; app shows upgrade notice. |
 | Two clients, different sizes | `resize_policy` decides; the other client renders with clipping/padding. |
 
-## 12. Testing Strategy
+## 13. Testing Strategy
 
 1. Unit tests for `comlink-proto` codec (round-trip; fuzzing with `cargo-fuzz`).
 2. Unit tests for the ring buffer, resume decision logic, OSC parsing (133, 9, 777, 52, 7737) and the activity state machine.
@@ -435,11 +483,10 @@ App-side per-host settings: hostname, SSH port, username, key, agent command, cl
 7. `comlink-cli` for manual testing without Android.
 8. Android: instrumentation tests for input handling; manual tests on real devices for IME behavior and background notification delivery.
 
-## 13. Future Work
+## 14. Future Work
 
-- Scripting CLI (`run --label`, `wait`, `capture`, `send`, event stream) so that scripts and AI agents can drive sessions. Not decided; needs discussion.
 - `direct-streamlocal` channels instead of the exec bridge (§6.1).
-- Self-hosted push delivery while the app is not running (§15).
+- Self-hosted push delivery while the app is not running (§16).
 - Restore screen and working directory after an OS reboot (§5.6.4).
 - QUIC or mosh-style UDP transport with connection migration.
 - Local-echo prediction for high-latency links.
@@ -447,7 +494,7 @@ App-side per-host settings: hostname, SSH port, username, key, agent command, cl
 - File upload/download via the existing channel.
 - iOS / desktop clients reusing `comlink-core`.
 
-## 14. Milestones
+## 15. Milestones
 
 | # | Deliverable | Done when |
 |---|---|---|
@@ -458,8 +505,9 @@ App-side per-host settings: hostname, SSH port, username, key, agent command, cl
 | M5 | Activity detection (OSC 133/7737/9/777, bell, heuristic), `WatchActivity`, OSC 52 `Clipboard`, `shell-init` | `comlink-cli list` shows states; `comlink-cli watch` prints notifications; OSC 52 reaches the local terminal |
 | M6 | Android app: host list (with port), known hosts, key generation, terminal view, IME, extra keys, clipboard | Usable shell on a phone through SSH |
 | M7 | Android foreground service, activity notifications, network-change reconnect, polish | Wi-Fi↔LTE switch keeps the session usable; a waiting command raises a notification with the app in background |
+| M8 | Scripting interface (§10): labels, `run`, `wait`, `capture`, `send`, `events`, `--json` | The example in §10.3 works locally and over `--ssh`. Independent of M6/M7; can be scheduled earlier. |
 
-## 15. Open Questions
+## 16. Open Questions
 
 1. Minimum Android version (proposal: API 26 / Android 8.0).
 2. `russh` maturity on Android (key exchange algorithms supported by common sshd configurations, behavior under network loss). Needs a spike at the start of M3.
@@ -469,13 +517,13 @@ App-side per-host settings: hostname, SSH port, username, key, agent command, cl
 6. Push delivery while the app is not running, compatible with self-hosting: UnifiedPush with a self-hosted ntfy server, or nothing (foreground service only). Decide after M7.
 7. ~~VT crate choice~~: `vt100` chosen in M1.
 
-## 16. Implementation Status
+## 17. Implementation Status
 
 | Milestone | Status | Notes |
 |---|---|---|
 | M1 | Done | Uses a loopback-only WebSocket listener, written before the SSH decision (v0.3). Replaced in M3. |
 | M2 | Done | `comlink-cli` attaches with auto-reconnect; detach with `Ctrl-]`. |
-| M3–M7 | Not started | |
+| M3–M8 | Not started | |
 
 Deviations in M1/M2 from the sections above:
 
