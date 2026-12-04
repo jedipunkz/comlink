@@ -112,6 +112,20 @@ impl TerminalState {
         self.parser.process(bytes);
     }
 
+    /// Show the screen `lines` lines back in the scrollback (0 = live
+    /// screen). Clamped to the scrollback length; returns the offset now
+    /// shown. While scrolled back, new output keeps the view where it is.
+    pub fn set_view_offset(&mut self, lines: usize) -> usize {
+        let screen = self.parser.screen_mut();
+        screen.set_scrollback(lines);
+        screen.scrollback()
+    }
+
+    /// Lines currently scrolled back (see [`set_view_offset`](Self::set_view_offset)).
+    pub fn view_offset(&self) -> usize {
+        self.parser.screen().scrollback()
+    }
+
     /// What changed on the visible screen since the previous call.
     pub fn take_damage(&mut self) -> Damage {
         let screen = self.parser.screen();
@@ -173,6 +187,20 @@ mod tests {
         assert_eq!(t.screen().contents(), "new");
         t.process(b"!");
         assert_eq!(t.screen().contents(), "new!");
+    }
+
+    #[test]
+    fn view_offset_scrolls_back_and_is_clamped() {
+        let mut t = TerminalState::new(10, 2);
+        t.process(b"a\r\nb\r\nc\r\nd");
+        assert_eq!(t.view_offset(), 0);
+        t.take_damage();
+        assert_eq!(t.set_view_offset(1), 1);
+        assert_eq!(t.screen().contents(), "b\nc");
+        assert_eq!(t.take_damage().rows, vec![0, 1]);
+        assert_eq!(t.set_view_offset(100), 2);
+        assert_eq!(t.set_view_offset(0), 0);
+        assert_eq!(t.screen().contents(), "c\nd");
     }
 
     #[test]
