@@ -89,3 +89,58 @@ async fn daemon_refuses_second_instance() {
     );
     first.kill().await.unwrap();
 }
+
+/// The runtime directory vanishes under a running daemon (logind removing
+/// `$XDG_RUNTIME_DIR`, a tmp cleaner): the daemon re-creates its socket and
+/// lock, and the next bridge reaches the same daemon and its sessions
+/// instead of starting a second daemon (#5).
+#[tokio::test]
+async fn daemon_recreates_removed_runtime_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = dir.path().join("rt");
+    let _reaper = DaemonReaper(rt.clone());
+    let mut daemon = tokio::process::Command::new(agent_bin())
+        .args(["daemon", "--watchdog-ms", "200", "--runtime-dir"])
+        .arg(&rt)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let sock = rt.join("daemon.sock");
+    wait_until(|| sock.exists()).await;
+
+    let endpoint = Endpoint::Command(vec![
+        agent_bin().display().to_string(),
+        "bridge".into(),
+        "--runtime-dir".into(),
+        rt.display().to_string(),
+    ]);
+    let mut c = Connection::connect(&endpoint, "test").await.unwrap();
+    let id = c
+        .create_session(None, 80, 24, Some(vec!["/bin/sh".into()]))
+        .await
+        .unwrap()
+        .id;
+    c.close().await;
+
+    std::fs::remove_dir_all(&rt).unwrap();
+    wait_until(|| sock.exists() && daemon_pid(&rt).is_some()).await;
+    assert_eq!(daemon_pid(&rt), Some(daemon.id().unwrap() as i32));
+
+    let mut c = Connection::connect(&endpoint, "test").await.unwrap();
+    let sessions = c.list_sessions().await.unwrap();
+    assert!(sessions.iter().any(|s| s.id == id), "{sessions:?}");
+    assert!(
+        daemon.try_wait().unwrap().is_none(),
+        "daemon must keep running"
+    );
+}
+
+async fn wait_until(mut cond: impl FnMut() -> bool) {
+    tokio::time::timeout(common::WAIT, async {
+        while !cond() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("condition not reached");
+}

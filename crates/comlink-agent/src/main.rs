@@ -28,9 +28,14 @@ enum Cmd {
 #[derive(Debug, Args)]
 struct DaemonArgs {
     /// Directory for the socket and lock file.
-    /// Default: $XDG_RUNTIME_DIR/comlink, else ~/.local/state/comlink/run.
+    /// Default: ~/.local/state/comlink/run (/tmp/comlink-UID if that path is
+    /// too long for a socket).
     #[arg(long)]
     runtime_dir: Option<PathBuf>,
+
+    /// Interval of the check that re-creates a removed socket or lock file.
+    #[arg(long, hide = true, default_value_t = 10_000)]
+    watchdog_ms: u64,
 
     /// Shell for new sessions. Defaults to $SHELL, then /bin/sh.
     #[arg(long)]
@@ -72,7 +77,12 @@ async fn main() -> anyhow::Result<()> {
                 snapshot_scrollback_lines: args.snapshot_scrollback_lines,
                 max_sessions: args.max_sessions,
             };
-            daemon::run(RuntimeDir::resolve(args.runtime_dir)?, cfg).await
+            daemon::run_with_watchdog(
+                RuntimeDir::resolve(args.runtime_dir)?,
+                cfg,
+                std::time::Duration::from_millis(args.watchdog_ms.max(100)),
+            )
+            .await
         }
         Cmd::Bridge { runtime_dir } => {
             // stdout carries the protocol: log to stderr only, warnings only.
