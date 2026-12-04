@@ -9,6 +9,7 @@ import android.os.LocaleList
 import android.text.InputType
 import android.util.TypedValue
 import android.view.GestureDetector
+import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
@@ -37,6 +38,9 @@ import uniffi.comlink_ffi.TermColor
  */
 @SuppressLint("ViewConstructor")
 class TerminalView(context: Context) : View(context) {
+    /** Called with the touch position (in pixels) on a long press. */
+    var onLongPress: ((x: Float, y: Float) -> Unit)? = null
+
     /** Called with the grid size whenever it changes. */
     var onGridSize: ((cols: Int, rows: Int) -> Unit)? = null
 
@@ -314,6 +318,12 @@ class TerminalView(context: Context) : View(context) {
         override fun onDoubleTap(e: MotionEvent): Boolean {
             send(KeyEncoder.key(Key.Right, applicationCursor = frame?.applicationCursor == true))
             return true
+        }
+
+        override fun onLongPress(e: MotionEvent) {
+            val listener = onLongPress ?: return
+            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            listener(e.x, e.y)
         }
 
         override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {

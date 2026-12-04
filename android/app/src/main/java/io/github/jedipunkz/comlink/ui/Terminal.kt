@@ -3,11 +3,13 @@ package io.github.jedipunkz.comlink.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
@@ -38,6 +40,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import io.github.jedipunkz.comlink.ComlinkApp
@@ -61,6 +64,15 @@ fun TerminalScreen(app: ComlinkApp, hostId: String, sessionId: String, onBack: (
     var status by remember { mutableStateOf<String?>("Attaching…") }
     var ended by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
+    // Where a long press opened the paste menu (pixels in the view); null: closed.
+    var pressAt by remember { mutableStateOf<IntOffset?>(null) }
+    LaunchedEffect(view) { view.onLongPress = { x, y -> pressAt = IntOffset(x.toInt(), y.toInt()) } }
+
+    fun paste() {
+        val clip = context.getSystemService(ClipboardManager::class.java)?.primaryClip
+        val text = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)
+        if (!text.isNullOrEmpty()) view.paste(text.toString())
+    }
     val ctrl by view.ctrl.collectAsState()
     val alt by view.alt.collectAsState()
     val ime by view.ime.collectAsState()
@@ -154,9 +166,7 @@ fun TerminalScreen(app: ComlinkApp, hostId: String, sessionId: String, onBack: (
                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                         DropdownMenuItem(text = { Text("Paste") }, onClick = {
                             menu = false
-                            val clip = context.getSystemService(ClipboardManager::class.java)?.primaryClip
-                            val text = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)
-                            if (!text.isNullOrEmpty()) view.paste(text.toString())
+                            paste()
                         })
                         DropdownMenuItem(text = { Text("Copy screen text") }, onClick = {
                             menu = false
@@ -219,7 +229,20 @@ fun TerminalScreen(app: ComlinkApp, hostId: String, sessionId: String, onBack: (
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
                 )
             }
-            AndroidView(factory = { view }, modifier = Modifier.weight(1f).fillMaxWidth())
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                AndroidView(factory = { view }, modifier = Modifier.fillMaxSize())
+                pressAt?.let { at ->
+                    // A zero-size anchor at the press, so the menu opens there.
+                    Box(Modifier.offset { at }) {
+                        DropdownMenu(expanded = true, onDismissRequest = { pressAt = null }) {
+                            DropdownMenuItem(text = { Text("Paste") }, onClick = {
+                                pressAt = null
+                                paste()
+                            })
+                        }
+                    }
+                }
+            }
             ExtraKeys(view, ctrl, alt, ime)
         }
     }
