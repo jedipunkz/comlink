@@ -35,6 +35,9 @@ pub enum Error {
     OutputGap { have: u64, got: u64 },
     #[error(transparent)]
     Ssh(#[from] ssh::SshError),
+    /// The host client stopped after an unrecoverable error.
+    #[error("{0}")]
+    Fatal(String),
 }
 
 impl From<ErrorBody> for Error {
@@ -51,6 +54,7 @@ impl Error {
     pub fn is_fatal(&self) -> bool {
         match self {
             Error::Ssh(e) => e.is_fatal(),
+            Error::Fatal(_) => true,
             Error::Agent { code, .. } => matches!(
                 code,
                 ErrorCode::VersionMismatch | ErrorCode::HandshakeRequired
