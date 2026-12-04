@@ -183,3 +183,14 @@ async fn errors_name_the_missing_pane_and_the_limit() {
     );
     wait_for(&mut rx, |e, _| matches!(e, SessionEvent::Fatal(_))).await;
 }
+
+#[tokio::test]
+async fn terminal_queries_are_answered_on_the_programs_input() {
+    let (host, _dir) = start_agent(2).await;
+    let s = host.create_session(None, 80, 24, sh()).await.unwrap();
+    let (p, mut rx) = host.attach(&s.id, 80, 24, TerminalMode::Raw);
+    // The answer arrives as typed input; the shell's line editor shows
+    // its printable tail.
+    p.input(b"printf '\\033[c'\n".to_vec());
+    wait_for(&mut rx, |_, t| t.contains("62;22c")).await;
+}

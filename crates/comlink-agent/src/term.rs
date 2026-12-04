@@ -31,7 +31,8 @@ pub struct ResumeRequest {
 
 /// Rows that scrolled off the main screen, oldest first, each as SGR
 /// sequences and text starting from default attributes. Also collects
-/// resume registrations, which arrive as OSC sequences.
+/// resume registrations, which arrive as OSC sequences, and answers
+/// terminal queries.
 struct Scrollback {
     lines: VecDeque<String>,
     capacity: usize,
@@ -39,7 +40,16 @@ struct Scrollback {
     /// it are ignored.
     token: Option<String>,
     resume: Option<ResumeRequest>,
+    /// Kitty keyboard protocol flags pushed by the program, newest last.
+    /// ponytail: one stack for both screens (the protocol keeps one per
+    /// screen); split it if a program relies on that.
+    keyboard: Vec<u16>,
+    /// Answers to queries, for the program's input.
+    replies: Vec<u8>,
 }
+
+/// Entries kept on the keyboard flag stack.
+const MAX_KEYBOARD_STACK: usize = 16;
 
 impl Scrollback {
     /// `OSC 7737 ; resume ; <token> ; <pid> ; <command> ST`.
@@ -70,6 +80,57 @@ impl Scrollback {
 }
 
 impl Callbacks for Scrollback {
+    /// Primary device attributes, and the kitty keyboard protocol
+    /// (<https://sw.kovidgoyal.net/kitty/keyboard-protocol/>): programs such
+    /// as Claude Code tell Ctrl+Enter from Enter only once the terminal
+    /// answers its query. Clients send modified Enter as `CSI 13 ; m u`.
+    fn unhandled_csi(
+        &mut self,
+        _: &mut Screen,
+        i1: Option<u8>,
+        i2: Option<u8>,
+        params: &[&[u16]],
+        c: char,
+    ) {
+        let first = params.first().and_then(|p| p.first()).copied();
+        let current = self.keyboard.last().copied().unwrap_or(0);
+        match (i1, i2, c) {
+            (None, None, 'c') if first.unwrap_or(0) == 0 => {
+                // VT220 with ANSI colour, as most terminals answer.
+                self.replies.extend_from_slice(b"\x1b[?62;22c");
+            }
+            (Some(b'?'), None, 'u') => {
+                self.replies
+                    .extend_from_slice(format!("\x1b[?{current}u").as_bytes());
+            }
+            (Some(b'>'), None, 'u') => {
+                if self.keyboard.len() == MAX_KEYBOARD_STACK {
+                    self.keyboard.remove(0);
+                }
+                self.keyboard.push(first.unwrap_or(0));
+            }
+            (Some(b'<'), None, 'u') => {
+                let n = usize::from(first.unwrap_or(1).max(1));
+                self.keyboard
+                    .truncate(self.keyboard.len().saturating_sub(n));
+            }
+            (Some(b'='), None, 'u') => {
+                let flags = first.unwrap_or(0);
+                let mode = params.get(1).and_then(|p| p.first()).copied().unwrap_or(1);
+                let new = match mode {
+                    2 => current | flags,
+                    3 => current & !flags,
+                    _ => flags,
+                };
+                match self.keyboard.last_mut() {
+                    Some(top) => *top = new,
+                    None => self.keyboard.push(new),
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn unhandled_osc(&mut self, _: &mut Screen, params: &[&[u8]]) {
         if let [b"7737", b"resume", rest @ ..] = params {
             self.on_resume(rest);
@@ -108,6 +169,8 @@ impl TermModel {
             capacity: scrollback_lines,
             token,
             resume: None,
+            keyboard: Vec::new(),
+            replies: Vec::new(),
         };
         Self {
             parser: vt100::Parser::new_with_callbacks(nz(rows), nz(cols), 0, sink),
@@ -121,6 +184,12 @@ impl TermModel {
     /// The last resume registration seen since the previous call.
     pub fn take_resume(&mut self) -> Option<ResumeRequest> {
         self.parser.callbacks_mut().resume.take()
+    }
+
+    /// Answers to terminal queries seen since the previous call, to be
+    /// written to the program's input.
+    pub fn take_replies(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.parser.callbacks_mut().replies)
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
@@ -285,6 +354,22 @@ mod tests {
         assert!(p.screen().alternate_screen());
         assert!(p.screen().application_cursor());
         assert_eq!(p.screen().contents(), "full");
+    }
+
+    #[test]
+    fn terminal_queries_are_answered() {
+        let mut t = TermModel::new(80, 24, 10, None);
+        t.process(b"\x1b[c\x1b[?u");
+        assert_eq!(t.take_replies(), b"\x1b[?62;22c\x1b[?0u");
+        assert!(t.take_replies().is_empty());
+        // Push, modify, query, pop.
+        t.process(b"\x1b[>1u\x1b[?u\x1b[=8;2u\x1b[?u\x1b[=1;3u\x1b[?u");
+        assert_eq!(t.take_replies(), b"\x1b[?1u\x1b[?9u\x1b[?8u");
+        t.process(b"\x1b[>3u\x1b[<u\x1b[?u\x1b[<5u\x1b[?u");
+        assert_eq!(t.take_replies(), b"\x1b[?8u\x1b[?0u");
+        // DA2 and other CSI sequences are not answered.
+        t.process(b"\x1b[>c\x1b[6n");
+        assert!(t.take_replies().is_empty());
     }
 
     #[test]
