@@ -1,6 +1,6 @@
 //! Wire protocol shared by `comlink-agent` and clients.
 //!
-//! Every WebSocket binary frame carries exactly one message encoded with
+//! Every length-prefixed frame carries exactly one message encoded with
 //! [`postcard`]. See `DESIGN.md` §6.
 
 use serde::{Deserialize, Serialize};
@@ -10,10 +10,20 @@ pub mod frame;
 pub mod paths;
 
 /// Protocol version. Bumped on any incompatible change to the messages below.
-pub const PROTOCOL_VERSION: u32 = 1;
+///
+/// Version 2 adds request ids, per-connection channel handles and
+/// capability negotiation (DESIGN.md §6.3).
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Opaque session identifier assigned by the agent.
 pub type SessionId = String;
+
+/// Request id chosen by the client; echoed in the matching [`ServerMsg::Response`].
+pub type RequestId = u32;
+
+/// Handle of one attachment, assigned by the agent in [`Reply::Attached`].
+/// Scoped to the connection.
+pub type ChannelId = u32;
 
 /// Messages sent from a client to the agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,8 +32,42 @@ pub enum ClientMsg {
     Hello {
         protocol_version: u32,
         client_name: String,
+        /// Optional message families the client understands. The agent
+        /// sends messages of a family only if both sides list it.
+        features: Vec<String>,
     },
+    /// A request answered by exactly one [`ServerMsg::Response`] with the same id.
+    Request {
+        id: RequestId,
+        body: Request,
+    },
+    /// Keystrokes / paste for an attached channel. At most
+    /// [`Limits::max_input`] bytes per message.
+    Input {
+        ch: ChannelId,
+        bytes: Vec<u8>,
+    },
+    Resize {
+        ch: ChannelId,
+        cols: u16,
+        rows: u16,
+    },
+    /// The client has processed output up to (excluding) `offset`.
+    Ack {
+        ch: ChannelId,
+        offset: u64,
+    },
+    Ping {
+        nonce: u64,
+    },
+}
+
+/// Request bodies. See [`Reply`] for the successful answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Request {
+    /// → [`Reply::SessionList`]
     ListSessions,
+    /// → [`Reply::SessionCreated`]
     CreateSession {
         name: Option<String>,
         cols: u16,
@@ -33,36 +77,28 @@ pub enum ClientMsg {
         env: Vec<(String, String)>,
     },
     /// Attach to a session, resuming after `last_offset` if given.
+    /// → [`Reply::Attached`], followed on the new channel by `Output`
+    /// (incremental) or `Snapshot`, then live `Output`.
     Attach {
         session_id: SessionId,
         last_offset: Option<u64>,
         cols: u16,
         rows: u16,
     },
-    Detach {
-        session_id: SessionId,
-    },
-    Input {
-        session_id: SessionId,
-        bytes: Vec<u8>,
-    },
-    Resize {
-        session_id: SessionId,
-        cols: u16,
-        rows: u16,
-    },
-    /// The client has processed output up to (excluding) `offset`.
-    Ack {
-        session_id: SessionId,
-        offset: u64,
-    },
-    /// Terminate a running session, or remove an exited one from the list.
-    KillSession {
-        session_id: SessionId,
-    },
-    Ping {
-        nonce: u64,
-    },
+    /// → [`Reply::Detached`]
+    Detach { ch: ChannelId },
+    /// Terminate a running session, or remove an exited one.
+    /// → [`Reply::SessionKilled`] once the session has exited.
+    KillSession { session_id: SessionId },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Reply {
+    SessionList { sessions: Vec<SessionInfo> },
+    SessionCreated { session: SessionInfo },
+    Attached { ch: ChannelId, mode: ResumeMode },
+    Detached,
+    SessionKilled,
 }
 
 /// Messages sent from the agent to a client.
@@ -71,47 +107,77 @@ pub enum ServerMsg {
     HelloAck {
         protocol_version: u32,
         agent_version: String,
+        /// Features enabled on this connection (subset of the client's).
+        features: Vec<String>,
+        limits: Limits,
     },
-    SessionList {
-        sessions: Vec<SessionInfo>,
+    Response {
+        id: RequestId,
+        result: Result<Reply, ErrorBody>,
     },
-    SessionCreated {
-        session: SessionInfo,
-    },
-    /// Reply to `Attach`. Followed by either `Output` (incremental) or
-    /// `Snapshot` and then live `Output`.
-    Attached {
-        session_id: SessionId,
-        mode: ResumeMode,
-    },
-    Detached {
-        session_id: SessionId,
-    },
-    /// Full terminal state. See [`Snapshot`].
+    /// Full terminal state for a channel. See [`Snapshot`]. May arrive at
+    /// any time (resync after lag); the client resets its terminal.
     Snapshot {
-        session_id: SessionId,
+        ch: ChannelId,
         snapshot: Snapshot,
     },
     /// PTY output. `offset` is the session offset of `bytes[0]`.
     Output {
-        session_id: SessionId,
+        ch: ChannelId,
         offset: u64,
         bytes: Vec<u8>,
     },
-    SessionExited {
-        session_id: SessionId,
+    /// The session's process exited. Last message of the channel.
+    Exited {
+        ch: ChannelId,
         exit_code: Option<u32>,
     },
-    SessionKilled {
-        session_id: SessionId,
+    /// A stream message (`Input`, `Resize`, `Ack`) for `ch` failed. The
+    /// channel stays open unless `code` is `SessionExited` or
+    /// `UnknownChannel`.
+    ChannelError {
+        ch: ChannelId,
+        error: ErrorBody,
     },
     Pong {
         nonce: u64,
     },
-    Error {
-        code: ErrorCode,
-        message: String,
-    },
+    /// Connection-level error (handshake, undecodable message). The agent
+    /// may close the connection after it.
+    Error(ErrorBody),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorBody {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl ErrorBody {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ErrorBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}: {}", self.code, self.message)
+    }
+}
+
+/// Limits the agent enforces, announced in [`ServerMsg::HelloAck`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limits {
+    /// Maximum encoded message size in bytes.
+    pub max_frame: u32,
+    /// Maximum `bytes` in one `Input`; clients split larger input.
+    pub max_input: u32,
+    /// Input bytes a session accepts before its program has read them;
+    /// beyond that `Input` fails with `InputOverflow`.
+    pub input_budget: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,6 +234,8 @@ pub enum ErrorCode {
     Internal,
     /// Input was discarded: the program has not read earlier input yet.
     InputOverflow,
+    /// No such channel on this connection.
+    UnknownChannel,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -203,22 +271,29 @@ mod tests {
         roundtrip_client(ClientMsg::Hello {
             protocol_version: PROTOCOL_VERSION,
             client_name: "test".into(),
+            features: vec!["activity".into()],
         });
-        roundtrip_client(ClientMsg::CreateSession {
-            name: Some("main".into()),
-            cols: 80,
-            rows: 24,
-            command: Some(vec!["/bin/sh".into(), "-l".into()]),
-            env: vec![("TERM".into(), "xterm-256color".into())],
+        roundtrip_client(ClientMsg::Request {
+            id: 7,
+            body: Request::CreateSession {
+                name: Some("main".into()),
+                cols: 80,
+                rows: 24,
+                command: Some(vec!["/bin/sh".into(), "-l".into()]),
+                env: vec![("TERM".into(), "xterm-256color".into())],
+            },
         });
-        roundtrip_client(ClientMsg::Attach {
-            session_id: "1".into(),
-            last_offset: Some(u64::MAX),
-            cols: 1,
-            rows: 1,
+        roundtrip_client(ClientMsg::Request {
+            id: u32::MAX,
+            body: Request::Attach {
+                session_id: "1".into(),
+                last_offset: Some(u64::MAX),
+                cols: 1,
+                rows: 1,
+            },
         });
         roundtrip_client(ClientMsg::Input {
-            session_id: "1".into(),
+            ch: 3,
             bytes: vec![0, 1, 2, 255],
         });
         roundtrip_client(ClientMsg::Ping { nonce: 42 });
@@ -226,8 +301,18 @@ mod tests {
 
     #[test]
     fn server_messages_roundtrip() {
+        roundtrip_server(ServerMsg::HelloAck {
+            protocol_version: PROTOCOL_VERSION,
+            agent_version: "0.1.0".into(),
+            features: vec![],
+            limits: Limits {
+                max_frame: 1 << 24,
+                max_input: 1 << 16,
+                input_budget: 1 << 20,
+            },
+        });
         roundtrip_server(ServerMsg::Snapshot {
-            session_id: "1".into(),
+            ch: 1,
             snapshot: Snapshot {
                 offset: 10,
                 cols: 80,
@@ -235,22 +320,40 @@ mod tests {
                 data: b"\x1b[H\x1b[Jhello".to_vec(),
             },
         });
-        roundtrip_server(ServerMsg::SessionList {
-            sessions: vec![SessionInfo {
-                id: "1".into(),
-                name: None,
-                created_at: 1,
-                last_active: 2,
-                cols: 80,
-                rows: 24,
-                attached_clients: 0,
-                exited: Some(ExitInfo { exit_code: Some(0) }),
-            }],
+        roundtrip_server(ServerMsg::Response {
+            id: 1,
+            result: Ok(Reply::SessionList {
+                sessions: vec![SessionInfo {
+                    id: "1".into(),
+                    name: None,
+                    created_at: 1,
+                    last_active: 2,
+                    cols: 80,
+                    rows: 24,
+                    attached_clients: 0,
+                    exited: Some(ExitInfo { exit_code: Some(0) }),
+                }],
+            }),
         });
-        roundtrip_server(ServerMsg::Error {
-            code: ErrorCode::SessionNotFound,
-            message: "nope".into(),
+        roundtrip_server(ServerMsg::Response {
+            id: 2,
+            result: Err(ErrorBody::new(ErrorCode::SessionNotFound, "nope")),
         });
+        roundtrip_server(ServerMsg::ChannelError {
+            ch: 9,
+            error: ErrorBody::new(ErrorCode::InputOverflow, "full"),
+        });
+    }
+
+    #[test]
+    fn hot_path_messages_are_compact() {
+        // Output header: variant + ch + offset varints; no session id string.
+        let msg = ServerMsg::Output {
+            ch: 1,
+            offset: 1000,
+            bytes: vec![b'x'; 10],
+        };
+        assert!(encode(&msg).unwrap().len() <= 10 + 6);
     }
 
     #[test]

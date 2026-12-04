@@ -3,7 +3,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use comlink_proto::frame::{read_frame, write_frame};
-use comlink_proto::{ClientMsg, ErrorCode, PROTOCOL_VERSION, ServerMsg, decode, encode};
+use comlink_proto::{
+    ClientMsg, ErrorBody, ErrorCode, Limits, PROTOCOL_VERSION, Reply, Request, RequestId,
+    ServerMsg, decode, encode,
+};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 use crate::ssh::{self, SshConfig};
@@ -18,6 +21,8 @@ pub enum Error {
     Agent { code: ErrorCode, message: String },
     #[error("unexpected message: {0:?}")]
     Unexpected(Box<ServerMsg>),
+    #[error("unexpected reply: {0:?}")]
+    UnexpectedReply(Box<Reply>),
     #[error("connection closed")]
     Closed,
     #[error(
@@ -30,6 +35,15 @@ pub enum Error {
     OutputGap { have: u64, got: u64 },
     #[error(transparent)]
     Ssh(#[from] ssh::SshError),
+}
+
+impl From<ErrorBody> for Error {
+    fn from(e: ErrorBody) -> Self {
+        Error::Agent {
+            code: e.code,
+            message: e.message,
+        }
+    }
 }
 
 impl Error {
@@ -99,6 +113,10 @@ impl ConnSender {
         Ok(())
     }
 
+    pub async fn request(&mut self, id: RequestId, body: Request) -> Result<(), Error> {
+        self.send(&ClientMsg::Request { id, body }).await
+    }
+
     pub async fn close(&mut self) {
         let _ = self.w.shutdown().await;
     }
@@ -127,11 +145,24 @@ impl Drop for ChildGuard {
     }
 }
 
-/// A handshaken connection to an agent.
+/// What the agent announced in its handshake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentInfo {
+    pub agent_version: String,
+    /// Optional features enabled on this connection.
+    pub features: Vec<String>,
+    pub limits: Limits,
+}
+
+/// A handshaken connection to an agent, used by one owner at a time.
+///
+/// [`Connection::request`] waits for the response with its id and discards
+/// other messages; use [`Connection::split`] to handle stream messages.
 pub struct Connection {
     tx: ConnSender,
     rx: ConnReceiver,
-    agent_version: String,
+    info: AgentInfo,
+    next_id: RequestId,
 }
 
 impl Connection {
@@ -213,22 +244,37 @@ impl Connection {
         tx.send(&ClientMsg::Hello {
             protocol_version: PROTOCOL_VERSION,
             client_name: client_name.to_string(),
+            features: Vec::new(),
         })
         .await
         .map_err(closed)?;
         match rx.recv().await.map_err(closed)? {
-            ServerMsg::HelloAck { agent_version, .. } => Ok(Self {
+            ServerMsg::HelloAck {
+                agent_version,
+                features,
+                limits,
+                ..
+            } => Ok(Self {
                 tx,
                 rx,
-                agent_version,
+                info: AgentInfo {
+                    agent_version,
+                    features,
+                    limits,
+                },
+                next_id: 1,
             }),
-            ServerMsg::Error { code, message } => Err(Error::Agent { code, message }),
+            ServerMsg::Error(e) => Err(e.into()),
             other => Err(Error::Unexpected(Box::new(other))),
         }
     }
 
     pub fn agent_version(&self) -> &str {
-        &self.agent_version
+        &self.info.agent_version
+    }
+
+    pub fn info(&self) -> &AgentInfo {
+        &self.info
     }
 
     pub async fn send(&mut self, msg: &ClientMsg) -> Result<(), Error> {
@@ -239,32 +285,27 @@ impl Connection {
         self.rx.recv().await
     }
 
-    /// Send a request and wait for the reply selected by `pick`.
-    /// Agent `Error` messages are returned as `Err`; other messages are skipped.
-    pub async fn request<T>(
-        &mut self,
-        msg: &ClientMsg,
-        mut pick: impl FnMut(ServerMsg) -> Option<T>,
-    ) -> Result<T, Error> {
-        self.send(msg).await?;
+    /// Send a request and wait for its response. Messages that are not the
+    /// response (stream data of channels attached through this connection)
+    /// are discarded.
+    pub async fn request(&mut self, body: Request) -> Result<Reply, Error> {
+        let id = self.next_id;
+        self.next_id = self.next_id.checked_add(1).unwrap_or(1);
+        self.tx.request(id, body).await?;
         loop {
             match self.recv().await? {
-                ServerMsg::Error { code, message } => return Err(Error::Agent { code, message }),
-                m => {
-                    if let Some(v) = pick(m) {
-                        return Ok(v);
-                    }
-                }
+                ServerMsg::Response { id: rid, result } if rid == id => return Ok(result?),
+                ServerMsg::Error(e) => return Err(e.into()),
+                _ => {}
             }
         }
     }
 
     pub async fn list_sessions(&mut self) -> Result<Vec<comlink_proto::SessionInfo>, Error> {
-        self.request(&ClientMsg::ListSessions, |m| match m {
-            ServerMsg::SessionList { sessions } => Some(sessions),
-            _ => None,
-        })
-        .await
+        match self.request(Request::ListSessions).await? {
+            Reply::SessionList { sessions } => Ok(sessions),
+            other => Err(Error::UnexpectedReply(Box::new(other))),
+        }
     }
 
     pub async fn create_session(
@@ -274,29 +315,29 @@ impl Connection {
         rows: u16,
         command: Option<Vec<String>>,
     ) -> Result<comlink_proto::SessionInfo, Error> {
-        let msg = ClientMsg::CreateSession {
+        let req = Request::CreateSession {
             name,
             cols,
             rows,
             command,
             env: Vec::new(),
         };
-        self.request(&msg, |m| match m {
-            ServerMsg::SessionCreated { session } => Some(session),
-            _ => None,
-        })
-        .await
+        match self.request(req).await? {
+            Reply::SessionCreated { session } => Ok(session),
+            other => Err(Error::UnexpectedReply(Box::new(other))),
+        }
     }
 
+    /// Kill a session. Resolves once it has exited (up to a few seconds
+    /// while the agent escalates signals).
     pub async fn kill_session(&mut self, session_id: &str) -> Result<(), Error> {
-        let msg = ClientMsg::KillSession {
+        let req = Request::KillSession {
             session_id: session_id.to_string(),
         };
-        self.request(&msg, |m| match m {
-            ServerMsg::SessionKilled { session_id: id } if id == session_id => Some(()),
-            _ => None,
-        })
-        .await
+        match self.request(req).await? {
+            Reply::SessionKilled => Ok(()),
+            other => Err(Error::UnexpectedReply(Box::new(other))),
+        }
     }
 
     /// Close the connection.

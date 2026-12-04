@@ -4,8 +4,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use comlink_proto::frame::{read_frame, write_frame};
-use comlink_proto::{ClientMsg, ErrorCode, PROTOCOL_VERSION, ServerMsg, SessionId, decode, encode};
+use comlink_proto::frame::{MAX_FRAME, read_frame, write_frame};
+use comlink_proto::{
+    ChannelId, ClientMsg, ErrorBody, ErrorCode, Limits, PROTOCOL_VERSION, Reply, Request,
+    RequestId, ServerMsg, decode, encode,
+};
 use nix::unistd::Uid;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixListener;
@@ -13,13 +16,27 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::session::{
-    InputError, ManagerError, Resume, SessionHandle, SessionManager, SpawnRequest, SubEvent,
+    INPUT_BUDGET, InputError, ManagerError, Resume, SessionHandle, SessionManager, SpawnRequest,
+    SubEvent,
 };
 
 /// Max bytes per `Output` message when replaying from the ring buffer.
 const OUTPUT_CHUNK: usize = 64 * 1024;
+/// Max bytes per `Input` message.
+pub const MAX_INPUT: usize = 64 * 1024;
 /// Outbound queue per connection (messages).
 const OUT_QUEUE: usize = 1024;
+/// Optional message families this agent implements (none yet; M5 adds
+/// "activity").
+const FEATURES: &[&str] = &[];
+
+pub fn limits() -> Limits {
+    Limits {
+        max_frame: MAX_FRAME as u32,
+        max_input: MAX_INPUT as u32,
+        input_budget: INPUT_BUDGET as u32,
+    }
+}
 
 /// Accept connections on `listener`. Peers with a different UID are refused.
 pub async fn serve(listener: UnixListener, manager: Arc<SessionManager>) -> std::io::Result<()> {
@@ -64,15 +81,18 @@ impl Drop for Forwarder {
     }
 }
 
-fn error(code: ErrorCode, message: impl Into<String>) -> ServerMsg {
-    ServerMsg::Error {
-        code,
-        message: message.into(),
-    }
+/// An attachment of this connection to a session.
+struct Channel {
+    session: SessionHandle,
+    _forwarder: Forwarder,
 }
 
-fn gone() -> ServerMsg {
-    error(ErrorCode::SessionNotFound, "session is gone")
+fn err(code: ErrorCode, message: impl Into<String>) -> ErrorBody {
+    ErrorBody::new(code, message)
+}
+
+fn gone() -> ErrorBody {
+    err(ErrorCode::SessionNotFound, "session is gone")
 }
 
 /// Serve one client over any byte stream (Unix socket, test pipe).
@@ -103,7 +123,8 @@ where
         manager,
         out: out_tx,
         handshaken: false,
-        attached: HashMap::new(),
+        channels: HashMap::new(),
+        next_ch: 1,
         overflowed: HashSet::new(),
     };
 
@@ -119,8 +140,11 @@ where
         let msg = match decode::<ClientMsg>(&data) {
             Ok(m) => m,
             Err(e) => {
-                conn.send(error(ErrorCode::InvalidRequest, e.to_string()))
-                    .await;
+                conn.send(ServerMsg::Error(err(
+                    ErrorCode::InvalidRequest,
+                    e.to_string(),
+                )))
+                .await;
                 continue;
             }
         };
@@ -134,17 +158,18 @@ where
     result
 }
 
-/// Per-connection state. Requests are handled in order; nothing here waits
+/// Per-connection state. Messages are handled in order; nothing here waits
 /// on a session's program (input is queued without blocking, kills finish in
-/// the background), so pings and other sessions are never held up.
+/// the background), so pings and other channels are never held up.
 struct Connection {
     manager: Arc<SessionManager>,
     out: mpsc::Sender<ServerMsg>,
     handshaken: bool,
-    attached: HashMap<SessionId, Forwarder>,
-    /// Sessions that rejected input; reported once until input is accepted
+    channels: HashMap<ChannelId, Channel>,
+    next_ch: ChannelId,
+    /// Channels that rejected input; reported once until input is accepted
     /// again, so a flood does not produce a flood of errors.
-    overflowed: HashSet<SessionId>,
+    overflowed: HashSet<ChannelId>,
 }
 
 impl Connection {
@@ -152,10 +177,16 @@ impl Connection {
         let _ = self.out.send(msg).await;
     }
 
-    fn session(&self, id: &str) -> Result<SessionHandle, ServerMsg> {
+    fn session(&self, id: &str) -> Result<SessionHandle, ErrorBody> {
         self.manager
             .get(id)
-            .ok_or_else(|| error(ErrorCode::SessionNotFound, format!("no session {id}")))
+            .ok_or_else(|| err(ErrorCode::SessionNotFound, format!("no session {id}")))
+    }
+
+    fn channel(&self, ch: ChannelId) -> Result<&Channel, ErrorBody> {
+        self.channels
+            .get(&ch)
+            .ok_or_else(|| err(ErrorCode::UnknownChannel, format!("no channel {ch}")))
     }
 
     /// Returns `false` to close the connection.
@@ -163,83 +194,35 @@ impl Connection {
         if !self.handshaken {
             return self.handshake(msg).await;
         }
-        let reply = match msg {
-            ClientMsg::Hello { .. } => Some(error(ErrorCode::InvalidRequest, "duplicate Hello")),
-            ClientMsg::Ping { nonce } => Some(ServerMsg::Pong { nonce }),
-            ClientMsg::ListSessions => Some(ServerMsg::SessionList {
-                sessions: self.manager.list().await,
-            }),
-            ClientMsg::CreateSession {
-                name,
-                cols,
-                rows,
-                command,
-                env,
-            } => Some(
-                self.create(SpawnRequest {
-                    name,
-                    cols,
-                    rows,
-                    command,
-                    env,
-                })
-                .await,
-            ),
-            ClientMsg::Attach {
-                session_id,
-                last_offset,
-                cols,
-                rows,
-            } => match self.session(&session_id) {
-                Err(e) => Some(e),
-                Ok(s) => self.attach(s, last_offset, cols, rows).await,
-            },
-            ClientMsg::Detach { session_id } => {
-                if self.attached.remove(&session_id).is_some() {
-                    Some(ServerMsg::Detached { session_id })
-                } else {
-                    Some(error(ErrorCode::InvalidRequest, "not attached"))
-                }
+        let channel_error = match msg {
+            ClientMsg::Hello { .. } => {
+                self.send(ServerMsg::Error(err(
+                    ErrorCode::InvalidRequest,
+                    "duplicate Hello",
+                )))
+                .await;
+                return true;
             }
-            ClientMsg::Input { session_id, bytes } => match self.session(&session_id) {
-                Err(e) => Some(e),
-                Ok(s) => match s.write_input(Bytes::from(bytes)) {
-                    Ok(()) => {
-                        self.overflowed.remove(&session_id);
-                        None
-                    }
-                    Err(InputError::Full) => self
-                        .overflowed
-                        .insert(session_id)
-                        .then(|| error(ErrorCode::InputOverflow, InputError::Full.to_string())),
-                    Err(InputError::Closed) => {
-                        Some(error(ErrorCode::SessionExited, "session has exited"))
-                    }
-                },
-            },
-            ClientMsg::Resize {
-                session_id,
-                cols,
-                rows,
-            } => match self.session(&session_id) {
-                Err(e) => Some(e),
-                Ok(s) => s.resize(cols, rows).await.err().map(|_| gone()),
-            },
-            ClientMsg::Ack { session_id, offset } => {
-                tracing::trace!(%session_id, offset, "ack");
-                None
+            ClientMsg::Ping { nonce } => {
+                self.send(ServerMsg::Pong { nonce }).await;
+                return true;
             }
-            ClientMsg::KillSession { session_id } => match self.session(&session_id) {
-                Err(e) => Some(e),
-                Ok(s) => {
-                    self.attached.remove(&session_id);
-                    self.kill(s);
-                    None
-                }
+            ClientMsg::Request { id, body } => {
+                self.request(id, body).await;
+                return true;
+            }
+            ClientMsg::Input { ch, bytes } => self.input(ch, bytes).map_err(|e| (ch, e)),
+            ClientMsg::Resize { ch, cols, rows } => match self.channel(ch) {
+                Err(e) => Err((ch, e)),
+                Ok(c) => c.session.resize(cols, rows).await.map_err(|_| (ch, gone())),
             },
+            ClientMsg::Ack { ch, offset } => {
+                tracing::trace!(ch, offset, "ack");
+                Ok(())
+            }
         };
-        if let Some(reply) = reply {
-            self.send(reply).await;
+        if let Err((ch, error)) = channel_error {
+            self.send(ServerMsg::ChannelError { ch, error }).await;
         }
         true
     }
@@ -249,12 +232,19 @@ impl Connection {
             ClientMsg::Hello {
                 protocol_version,
                 client_name,
+                features,
             } if protocol_version == PROTOCOL_VERSION => {
-                tracing::info!(%client_name, "handshake ok");
+                let enabled: Vec<String> = features
+                    .into_iter()
+                    .filter(|f| FEATURES.contains(&f.as_str()))
+                    .collect();
+                tracing::info!(%client_name, ?enabled, "handshake ok");
                 self.handshaken = true;
                 self.send(ServerMsg::HelloAck {
                     protocol_version: PROTOCOL_VERSION,
                     agent_version: env!("CARGO_PKG_VERSION").to_string(),
+                    features: enabled,
+                    limits: limits(),
                 })
                 .await;
                 true
@@ -262,85 +252,188 @@ impl Connection {
             ClientMsg::Hello {
                 protocol_version, ..
             } => {
-                self.send(error(
+                self.send(ServerMsg::Error(err(
                     ErrorCode::VersionMismatch,
-                    format!("agent speaks {PROTOCOL_VERSION}, client {protocol_version}"),
-                ))
+                    format!(
+                        "agent {} speaks protocol {PROTOCOL_VERSION}, client {protocol_version}; \
+                         update the older side (restart the daemon after upgrading the agent)",
+                        env!("CARGO_PKG_VERSION")
+                    ),
+                )))
                 .await;
                 false
             }
             _ => {
-                self.send(error(ErrorCode::HandshakeRequired, "send Hello first"))
-                    .await;
+                self.send(ServerMsg::Error(err(
+                    ErrorCode::HandshakeRequired,
+                    "send Hello first",
+                )))
+                .await;
                 false
             }
         }
     }
 
-    async fn create(&self, req: SpawnRequest) -> ServerMsg {
+    async fn request(&mut self, id: RequestId, body: Request) {
+        let result = match body {
+            Request::ListSessions => Ok(Reply::SessionList {
+                sessions: self.manager.list().await,
+            }),
+            Request::CreateSession {
+                name,
+                cols,
+                rows,
+                command,
+                env,
+            } => {
+                self.create(SpawnRequest {
+                    name,
+                    cols,
+                    rows,
+                    command,
+                    env,
+                })
+                .await
+            }
+            Request::Attach {
+                session_id,
+                last_offset,
+                cols,
+                rows,
+            } => match self.session(&session_id) {
+                Err(e) => Err(e),
+                Ok(s) => {
+                    self.attach(id, s, last_offset, cols, rows).await;
+                    return;
+                }
+            },
+            Request::Detach { ch } => {
+                self.overflowed.remove(&ch);
+                match self.channels.remove(&ch) {
+                    Some(_) => Ok(Reply::Detached),
+                    None => Err(err(ErrorCode::UnknownChannel, format!("no channel {ch}"))),
+                }
+            }
+            Request::KillSession { session_id } => match self.session(&session_id) {
+                Err(e) => Err(e),
+                Ok(s) => {
+                    self.kill(id, s);
+                    return;
+                }
+            },
+        };
+        self.send(ServerMsg::Response { id, result }).await;
+    }
+
+    fn input(&mut self, ch: ChannelId, bytes: Vec<u8>) -> Result<(), ErrorBody> {
+        if bytes.len() > MAX_INPUT {
+            return Err(err(
+                ErrorCode::InvalidRequest,
+                format!(
+                    "input of {} bytes exceeds max_input {MAX_INPUT}",
+                    bytes.len()
+                ),
+            ));
+        }
+        let session = &self.channel(ch)?.session;
+        match session.write_input(Bytes::from(bytes)) {
+            Ok(()) => {
+                self.overflowed.remove(&ch);
+                Ok(())
+            }
+            Err(InputError::Full) if !self.overflowed.insert(ch) => Ok(()),
+            Err(InputError::Full) => {
+                Err(err(ErrorCode::InputOverflow, InputError::Full.to_string()))
+            }
+            Err(InputError::Closed) => Err(err(ErrorCode::SessionExited, "session has exited")),
+        }
+    }
+
+    async fn create(&self, req: SpawnRequest) -> Result<Reply, ErrorBody> {
         let handle = match self.manager.create(req).await {
             Ok(h) => h,
             Err(e @ ManagerError::TooManySessions(_)) => {
-                return error(ErrorCode::TooManySessions, e.to_string());
+                return Err(err(ErrorCode::TooManySessions, e.to_string()));
             }
-            Err(e) => return error(ErrorCode::SpawnFailed, e.to_string()),
+            Err(e) => return Err(err(ErrorCode::SpawnFailed, e.to_string())),
         };
         match handle.info().await {
-            Ok(session) => ServerMsg::SessionCreated { session },
-            Err(_) => gone(),
+            Ok(session) => Ok(Reply::SessionCreated { session }),
+            Err(_) => Err(gone()),
         }
     }
 
     /// Kill in the background: escalation can take seconds. The session stays
-    /// listed until it has exited; `SessionKilled` is sent then.
-    fn kill(&self, session: SessionHandle) {
+    /// listed until it has exited; the response is sent then. Channels
+    /// attached to it receive `Exited` as usual.
+    fn kill(&self, id: RequestId, session: SessionHandle) {
         let manager = Arc::clone(&self.manager);
         let out = self.out.clone();
         tokio::spawn(async move {
-            let id = session.id().clone();
+            let session_id = session.id().clone();
             let _ = session.kill().await;
             if !session.is_exited() {
-                tracing::warn!(session = %id, "processes survived SIGKILL; removing anyway");
+                tracing::warn!(session = %session_id, "processes survived SIGKILL; removing anyway");
             }
-            manager.remove(&id);
-            let _ = out.send(ServerMsg::SessionKilled { session_id: id }).await;
+            manager.remove(&session_id);
+            let _ = out
+                .send(ServerMsg::Response {
+                    id,
+                    result: Ok(Reply::SessionKilled),
+                })
+                .await;
         });
     }
 
+    /// Attach and answer request `id`. The response is queued before the
+    /// forwarder starts, so it precedes the channel's first message.
     async fn attach(
         &mut self,
+        id: RequestId,
         session: SessionHandle,
         last_offset: Option<u64>,
         cols: u16,
         rows: u16,
-    ) -> Option<ServerMsg> {
-        let id = session.id().clone();
-        // Replace any existing attachment of this connection to the session.
-        self.attached.remove(&id);
+    ) {
         let Ok(attachment) = session.attach(last_offset, cols, rows).await else {
-            return Some(gone());
+            self.send(ServerMsg::Response {
+                id,
+                result: Err(gone()),
+            })
+            .await;
+            return;
         };
-        self.send(ServerMsg::Attached {
-            session_id: id.clone(),
-            mode: attachment.mode,
+        let ch = self.next_ch;
+        self.next_ch = self.next_ch.checked_add(1).unwrap_or(1);
+        self.send(ServerMsg::Response {
+            id,
+            result: Ok(Reply::Attached {
+                ch,
+                mode: attachment.mode,
+            }),
         })
         .await;
-        let task = tokio::spawn(forward(id.clone(), attachment.events, self.out.clone()));
-        self.attached.insert(id, Forwarder(task));
-        None
+        let task = tokio::spawn(forward(ch, attachment.events, self.out.clone()));
+        self.channels.insert(
+            ch,
+            Channel {
+                session,
+                _forwarder: Forwarder(task),
+            },
+        );
     }
 }
 
 /// Relay a subscription to the client until the session exits or the
 /// connection goes away.
 async fn forward(
-    id: SessionId,
+    ch: ChannelId,
     mut events: mpsc::Receiver<SubEvent>,
     out: mpsc::Sender<ServerMsg>,
 ) {
     while let Some(ev) = events.recv().await {
         let last = matches!(ev, SubEvent::Exited { .. });
-        for msg in messages(&id, ev) {
+        for msg in messages(ch, ev) {
             if out.send(msg).await.is_err() {
                 return;
             }
@@ -352,9 +445,9 @@ async fn forward(
 }
 
 /// Protocol messages for one subscription event.
-fn messages(id: &SessionId, ev: SubEvent) -> Vec<ServerMsg> {
+fn messages(ch: ChannelId, ev: SubEvent) -> Vec<ServerMsg> {
     let output = |offset: u64, bytes: &[u8]| ServerMsg::Output {
-        session_id: id.clone(),
+        ch,
         offset,
         bytes: bytes.to_vec(),
     };
@@ -367,15 +460,9 @@ fn messages(id: &SessionId, ev: SubEvent) -> Vec<ServerMsg> {
                 Some(msg)
             })
             .collect(),
-        SubEvent::Resume(Resume::Snapshot(snapshot)) => vec![ServerMsg::Snapshot {
-            session_id: id.clone(),
-            snapshot,
-        }],
+        SubEvent::Resume(Resume::Snapshot(snapshot)) => vec![ServerMsg::Snapshot { ch, snapshot }],
         SubEvent::Output { offset, bytes } => vec![output(offset, &bytes)],
-        SubEvent::Exited { exit_code } => vec![ServerMsg::SessionExited {
-            session_id: id.clone(),
-            exit_code,
-        }],
+        SubEvent::Exited { exit_code } => vec![ServerMsg::Exited { ch, exit_code }],
     }
 }
 
@@ -387,7 +474,7 @@ mod tests {
     fn incremental_resume_is_chunked_contiguously() {
         let bytes = Bytes::from(vec![7u8; OUTPUT_CHUNK * 2 + 10]);
         let msgs = messages(
-            &"1".to_string(),
+            1,
             SubEvent::Resume(Resume::Incremental { offset: 100, bytes }),
         );
         let offsets: Vec<(u64, usize)> = msgs
@@ -411,7 +498,7 @@ mod tests {
     #[test]
     fn empty_replay_sends_nothing() {
         let msgs = messages(
-            &"1".to_string(),
+            1,
             SubEvent::Resume(Resume::Incremental {
                 offset: 5,
                 bytes: Bytes::new(),

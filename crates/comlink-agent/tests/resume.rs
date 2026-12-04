@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use comlink_agent::{SessionConfig as AgentConfig, SessionManager, serve};
-use comlink_core::proto::{ClientMsg, ResumeMode, ServerMsg};
+use comlink_core::proto::{ClientMsg, Reply, Request, ResumeMode, ServerMsg};
 use comlink_core::session::{self, SessionConfig, SessionEvent};
 use comlink_core::{Connection, Endpoint};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -138,14 +138,28 @@ async fn session_survives_reconnect_and_client_restart() {
     .await;
 }
 
+async fn attach(c: &mut Connection, id: &str, last_offset: Option<u64>) -> (u32, ResumeMode) {
+    let req = Request::Attach {
+        session_id: id.to_string(),
+        last_offset,
+        cols: 80,
+        rows: 24,
+    };
+    match c.request(req).await.unwrap() {
+        Reply::Attached { ch, mode } => (ch, mode),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn stale_offset_falls_back_to_snapshot() {
     let agent = start_agent(1024).await;
     let id = new_session(&agent.endpoint).await;
 
     let mut c = Connection::connect(&agent.endpoint, "test").await.unwrap();
+    let (ch, _) = attach(&mut c, &id, None).await;
     c.send(&ClientMsg::Input {
-        session_id: id.clone(),
+        ch,
         bytes:
             b"i=0; while [ $i -lt 400 ]; do echo line_$i; i=$((i+1)); done; echo done_$((1+1))\n"
                 .to_vec(),
@@ -154,20 +168,14 @@ async fn stale_offset_falls_back_to_snapshot() {
     .unwrap();
 
     // Wait until the agent has produced well over the ring capacity.
-    let mut attached = Connection::connect(&agent.endpoint, "test").await.unwrap();
+    let mut probe = Connection::connect(&agent.endpoint, "test").await.unwrap();
     timeout(WAIT, async {
         loop {
-            attached
-                .send(&ClientMsg::Attach {
-                    session_id: id.clone(),
-                    last_offset: None,
-                    cols: 80,
-                    rows: 24,
-                })
-                .await
-                .unwrap();
+            let (ch, _) = attach(&mut probe, &id, None).await;
             loop {
-                if let ServerMsg::Snapshot { snapshot, .. } = attached.recv().await.unwrap() {
+                if let ServerMsg::Snapshot { ch: sch, snapshot } = probe.recv().await.unwrap()
+                    && sch == ch
+                {
                     if String::from_utf8_lossy(&snapshot.data).contains("done_2") {
                         return;
                     }
@@ -181,24 +189,59 @@ async fn stale_offset_falls_back_to_snapshot() {
     .expect("output never finished");
 
     // Offset 0 is long gone from a 1 KiB ring.
-    c.send(&ClientMsg::Attach {
-        session_id: id.clone(),
-        last_offset: Some(0),
-        cols: 80,
-        rows: 24,
-    })
-    .await
-    .unwrap();
-    let mode = timeout(WAIT, async {
-        loop {
-            if let ServerMsg::Attached { mode, .. } = c.recv().await.unwrap() {
-                return mode;
-            }
-        }
-    })
-    .await
-    .unwrap();
+    let (_, mode) = timeout(WAIT, attach(&mut c, &id, Some(0))).await.unwrap();
     assert_eq!(mode, ResumeMode::Snapshot);
+}
+
+#[tokio::test]
+async fn responses_carry_request_ids_and_errors() {
+    let agent = start_agent(1024).await;
+    let mut c = Connection::connect(&agent.endpoint, "test").await.unwrap();
+    assert!(c.info().limits.max_input > 0);
+    c.send(&ClientMsg::Request {
+        id: 41,
+        body: Request::Attach {
+            session_id: "nope".into(),
+            last_offset: None,
+            cols: 80,
+            rows: 24,
+        },
+    })
+    .await
+    .unwrap();
+    c.send(&ClientMsg::Request {
+        id: 42,
+        body: Request::ListSessions,
+    })
+    .await
+    .unwrap();
+    match c.recv().await.unwrap() {
+        ServerMsg::Response { id: 41, result } => assert_eq!(
+            result.unwrap_err().code,
+            comlink_core::proto::ErrorCode::SessionNotFound
+        ),
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(matches!(
+        c.recv().await.unwrap(),
+        ServerMsg::Response {
+            id: 42,
+            result: Ok(Reply::SessionList { .. })
+        }
+    ));
+    // Stream messages for an unknown channel fail on that channel only.
+    c.send(&ClientMsg::Input {
+        ch: 99,
+        bytes: b"x".to_vec(),
+    })
+    .await
+    .unwrap();
+    match c.recv().await.unwrap() {
+        ServerMsg::ChannelError { ch: 99, error } => {
+            assert_eq!(error.code, comlink_core::proto::ErrorCode::UnknownChannel)
+        }
+        other => panic!("unexpected {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -217,16 +260,17 @@ async fn requests_before_hello_are_rejected() {
         unreachable!()
     };
     let mut s = tokio::net::UnixStream::connect(path).await.unwrap();
-    let bytes = comlink_core::proto::encode(&ClientMsg::ListSessions).unwrap();
+    let bytes = comlink_core::proto::encode(&ClientMsg::Request {
+        id: 1,
+        body: Request::ListSessions,
+    })
+    .unwrap();
     write_frame(&mut s, &bytes).await.unwrap();
     let frame = read_frame(&mut s).await.unwrap().unwrap();
     let reply = comlink_core::proto::decode::<ServerMsg>(&frame).unwrap();
     assert!(matches!(
         reply,
-        ServerMsg::Error {
-            code: comlink_core::proto::ErrorCode::HandshakeRequired,
-            ..
-        }
+        ServerMsg::Error(e) if e.code == comlink_core::proto::ErrorCode::HandshakeRequired
     ));
 }
 
@@ -249,4 +293,38 @@ async fn offline_client_reports_disconnect() {
         matches!(e, SessionEvent::Disconnected { .. })
     })
     .await;
+}
+
+#[tokio::test]
+async fn large_input_is_split_to_max_input() {
+    let agent = start_agent(1 << 20).await;
+    let file = agent_dir_file(&agent, "pasted");
+    // 150 KiB in 100-byte lines: more than two Input messages.
+    let total = 150 * 1024;
+    let script = format!(
+        "stty -echo; head -c {total} > {}; echo got_$((6*7))",
+        file.display()
+    );
+    let mut c = Connection::connect(&agent.endpoint, "test").await.unwrap();
+    assert!((c.info().limits.max_input as usize) < total / 2);
+    let id = c
+        .create_session(
+            None,
+            80,
+            24,
+            Some(vec!["/bin/sh".into(), "-c".into(), script]),
+        )
+        .await
+        .unwrap()
+        .id;
+    let (h, mut rx) = session::spawn(cfg(&agent.endpoint, &id));
+    wait_for(&mut rx, |e, _| matches!(e, SessionEvent::Connected { .. })).await;
+    let line = [vec![b'a'; 99], vec![b'\n']].concat();
+    h.input(line.repeat(total / line.len() + 1));
+    wait_for(&mut rx, |_, t| t.contains("got_42")).await;
+    assert_eq!(std::fs::metadata(&file).unwrap().len(), total as u64);
+}
+
+fn agent_dir_file(agent: &Agent, name: &str) -> PathBuf {
+    agent._dir.path().join(name)
 }
