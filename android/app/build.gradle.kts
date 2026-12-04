@@ -66,7 +66,12 @@ val uniffiBindgen = tasks.register<UniffiBindgen>("uniffiBindgen") {
 
 android {
     namespace = "io.github.jedipunkz.comlink"
-    compileSdk = 37
+    // Compose 1.13 requires API 37.1 (checkAarMetadata).
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 1
+        }
+    }
 
     defaultConfig {
         applicationId = "io.github.jedipunkz.comlink"
