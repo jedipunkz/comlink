@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Typeface
+import android.os.LocaleList
 import android.text.InputType
 import android.util.TypedValue
 import android.view.GestureDetector
@@ -16,6 +17,7 @@ import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -144,7 +146,12 @@ class TerminalView(context: Context) : View(context) {
     fun toggleIme() {
         _ime.value = !_ime.value
         preedit = ""
-        context.getSystemService(InputMethodManager::class.java)?.restartInput(this)
+        // The keyboard is reconfigured only for the focused view; the
+        // toggle button may have taken focus.
+        requestFocus()
+        val imm = context.getSystemService(InputMethodManager::class.java)
+        imm?.restartInput(this)
+        imm?.showSoftInput(this, 0)
         invalidate()
     }
 
@@ -181,10 +188,17 @@ class TerminalView(context: Context) : View(context) {
     override fun onCheckIsTextEditor(): Boolean = true
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
-        // A password-like field keeps keyboards in direct mode, but most
-        // also refuse to switch to Japanese there.
-        outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or
-            if (_ime.value) 0 else InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        if (_ime.value) {
+            // A plain text field (conversion candidates need suggestions),
+            // asking for a Japanese layout.
+            outAttrs.inputType = InputType.TYPE_CLASS_TEXT
+            outAttrs.hintLocales = LocaleList(Locale.JAPANESE)
+        } else {
+            // A password-like field keeps keyboards in direct mode, but most
+            // also refuse to switch to Japanese there.
+            outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or
+                InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        }
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or
             EditorInfo.IME_FLAG_NO_FULLSCREEN or
             EditorInfo.IME_ACTION_NONE
