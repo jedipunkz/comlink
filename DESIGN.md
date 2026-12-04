@@ -1,58 +1,73 @@
 # comlink — Design Document
 
-Status: Draft v0.2 (M1/M2 implemented, see §14)
+Status: Draft v0.3 (M1/M2 implemented, see §16)
 Date: 2026-12-04
+
+Changes from v0.2:
+
+- Transport is SSH instead of TLS/WebSocket with custom pairing (§6, §7).
+- New: activity detection and notifications (§8).
+- New: sessions survive agent restarts via per-session holder processes (§5.6).
+- New: clipboard integration via OSC 52 (§9).
+- New: explicit no-telemetry, self-hosted policy (§2.1).
 
 ## 1. Overview
 
 comlink is a remote terminal system for Android.
 
-- **Agent (server)**: a long-running daemon on a remote host. It owns shell processes (PTYs) and keeps them alive independently of any client.
-- **App (frontend)**: an Android application that renders the terminal and sends input.
+- **Agent (server)**: runs on a remote host. It owns shell processes (PTYs) and keeps them alive independently of any client and across restarts of the agent itself.
+- **App (frontend)**: an Android application that renders the terminal, sends input, and notifies the user when a session needs attention.
 
-The core property: **sessions survive client disconnects**. Killing the app, losing the network, or switching from Wi-Fi to LTE does not kill the shell. Reconnecting resumes the same session with the screen restored.
+Core properties:
+
+1. **Sessions survive client disconnects.** Killing the app, losing the network, or switching from Wi-Fi to LTE does not kill the shell. Reconnecting resumes the same session with the screen restored.
+2. **Sessions survive agent restarts.** Upgrading or crashing the agent daemon does not kill the shell.
+3. **The phone tells you when a session needs you.** A finished command or a program waiting for input raises a notification.
 
 ```
-+------------------+        TLS (WebSocket)        +-----------------------------+
-|  Android app     | <---------------------------> |  comlink-agent (remote host)|
-|                  |                                |                             |
-|  Kotlin UI       |   frames: input / output /     |  Session manager            |
-|  (Compose)       |   resize / resume / snapshot   |   ├─ Session 1: PTY + VT    |
-|      │ JNI       |                                |   ├─ Session 2: PTY + VT    |
-|  Rust core       |                                |   └─ ...                    |
-|  (protocol, VT)  |                                |  Auth / device registry     |
-+------------------+                                +-----------------------------+
++------------------+                     +-------------------------------------------+
+|  Android app     |   SSH (port N)      |  Remote host                              |
+|                  | ------------------> |  sshd                                     |
+|  Kotlin UI       |   exec channel:     |   └─ comlink-agent bridge   (per conn.)   |
+|  (Compose)       |   comlink-agent     |        │ Unix socket                      |
+|      │ JNI       |   bridge            |        ▼                                  |
+|  Rust core       |                     |  comlink-agent daemon  (registry, proto)  |
+|  (SSH, protocol, |   length-prefixed   |        │ Unix sockets                     |
+|   VT, activity)  |   postcard frames   |        ▼                                  |
++------------------+                     |  comlink-agent holder × N  (PTY + VT)     |
+                                         +-------------------------------------------+
 ```
 
 ## 2. Goals and Non-Goals
 
 ### 2.1 Goals
 
-1. Persistent shell sessions on the server, detached from the client lifecycle.
+1. Persistent shell sessions on the server, detached from the client lifecycle and from the agent daemon's lifecycle.
 2. Fast, lossless resume after disconnect (scrollback + current screen restored).
 3. Tolerate mobile network conditions: high latency, packet loss, IP changes.
 4. Multiple sessions per agent; multiple devices per user.
-5. Secure by default: encrypted transport, per-device credentials, no password auth.
-6. Rust for the agent and for shared client logic.
+5. Secure by default by reusing SSH: no new network-facing service, no passwords stored by comlink.
+6. Activity detection: know which sessions are working, waiting for the user, or done.
+7. Rust for the agent and for shared client logic.
+8. **No telemetry.** No analytics, crash reporting, usage tracking or "phone home" of any kind, in the agent or the app. Nothing is sent anywhere except to the user's own server.
+9. **Self-hosted.** No accounts and no required third-party service. Everything runs on hardware the user controls: their server (agent) and their phone (app). Distribution: source, release binaries, and an APK installable without Google Play (F-Droid compatible build).
 
 ### 2.2 Non-Goals (v1)
 
 - Replacing SSH for general use (no port forwarding, no SFTP, no X11).
-- iOS or desktop clients (the Rust core keeps this possible later).
+- iOS or desktop GUI clients (the Rust core keeps this possible later).
 - Multi-user agent (one agent runs as one Unix user).
-- Local-echo prediction (mosh-style). Considered for a later version (see §11).
+- Local-echo prediction (mosh-style). Considered for a later version (see §13).
+- Keeping processes alive across an OS reboot (impossible for a userspace tool; see §5.6.4).
+- Built-in VPN or overlay network support. comlink works over any network that can reach sshd.
 
 ## 3. Language Choice
 
-Request: Rust everywhere. Assessment:
-
 | Component | Language | Reason |
 |---|---|---|
-| Agent | Rust | Good fit: async I/O (tokio), PTY handling, single static binary. |
-| Client core (protocol, VT emulation, reconnect logic) | Rust | Shared, testable on desktop, reusable for future clients. |
+| Agent | Rust | Async I/O (tokio), PTY handling, single static binary. |
+| Client core (SSH, protocol, VT emulation, reconnect, activity) | Rust | Shared, testable on desktop, reusable for future clients. |
 | Android UI | Kotlin + Jetpack Compose | See below. |
-
-**Proposal: Kotlin for the Android UI layer, Rust for everything else.**
 
 A pure-Rust Android UI is possible but costly:
 
@@ -60,74 +75,80 @@ A pure-Rust Android UI is possible but costly:
 - Lifecycle (foreground service, notifications, background restrictions) is Java/Kotlin API surface.
 - Rust UI toolkits on Android (egui, Slint, etc.) have weak IME support, which is critical for a terminal.
 
-The Rust core is exposed to Kotlin via **UniFFI** (generated bindings, `.so` built with `cargo-ndk`). Kotlin is a thin layer: rendering, input, lifecycle.
+The Rust core is exposed to Kotlin via **UniFFI** (generated bindings, `.so` built with `cargo-ndk`). Kotlin is a thin layer: rendering, input, notifications, lifecycle.
 
 ## 4. Components
 
-### 4.1 Repository Layout (planned)
+### 4.1 Repository Layout
 
 ```
 comlink/
 ├── Cargo.toml              # workspace
 ├── crates/
 │   ├── comlink-proto/      # wire protocol types + codec (shared)
-│   ├── comlink-agent/      # server daemon binary
-│   ├── comlink-core/       # client core: connection, resume, VT model
-│   └── comlink-ffi/        # UniFFI bindings for comlink-core
-├── android/                # Gradle project (Kotlin, Compose)
+│   ├── comlink-agent/      # one binary: daemon, holder, bridge subcommands
+│   ├── comlink-core/       # client core: SSH, connection, resume, VT, activity
+│   ├── comlink-cli/        # desktop client for testing
+│   └── comlink-ffi/        # UniFFI bindings for comlink-core (planned)
+├── android/                # Gradle project (Kotlin, Compose) (planned)
 └── DESIGN.md
 ```
 
 ### 4.2 Agent (`comlink-agent`)
 
-Runs as a normal user (no root). Started via systemd user unit or manually.
+One binary with three roles. Runs as a normal user; never requires root.
 
-Responsibilities:
+| Subcommand | Lifetime | Role |
+|---|---|---|
+| `comlink-agent daemon` | Long-running, one per user | Client protocol, session registry, activity aggregation. Restartable at any time without losing sessions. |
+| `comlink-agent holder` | One per session, lives as long as the session | Owns the PTY master, child process, ring buffer and VT model (§5.6). Started by the daemon. |
+| `comlink-agent bridge` | One per client connection | Started by sshd through the SSH exec channel. Connects stdin/stdout to the daemon's Unix socket. Starts the daemon if it is not running. |
 
-1. Listen on a TCP port with TLS.
-2. Authenticate devices.
-3. Manage sessions: create, list, attach, detach, kill.
-4. For each session:
-   - Spawn the user's shell in a PTY (`portable-pty` or `nix::pty`).
-   - Read PTY output continuously, even with no client attached.
-   - Feed output into a **server-side terminal model** (`alacritty_terminal` or `vt100` crate) to track the current screen.
-   - Append output to a **sequenced ring buffer** for incremental resume.
-5. Persist session metadata (not PTY state) so `list` works after a client restart.
+Runtime directory: `$XDG_RUNTIME_DIR/comlink/` if set, else `~/.local/state/comlink/run/`. Mode `0700`.
 
-Key crates: `tokio`, `tokio-rustls`, `tokio-tungstenite`, `portable-pty`, `alacritty_terminal` (or `vt100`), `serde`, `postcard` (binary encoding), `tracing`.
+```
+<runtime>/daemon.sock          # daemon client socket
+<runtime>/daemon.lock          # flock: one daemon per user
+<runtime>/sessions/<id>.sock   # holder socket
+<runtime>/sessions/<id>.json   # session metadata (name, created_at, command, cwd)
+```
+
+Key crates: `tokio`, `portable-pty`, `vt100`, `serde`, `postcard`, `tracing`, `nix` (peer credentials, setsid).
 
 #### Session lifetime
 
-- A session lives until its shell exits or it is explicitly killed.
+- A session lives until its process exits or it is explicitly killed.
 - Optional idle timeout (default: none).
-- Agent restart kills sessions in v1 (PTYs cannot be handed over trivially). Mitigation: the agent is meant to be long-lived; a future version may split a per-session holder process (see §11).
+- Exited sessions stay in the list until removed or 24 h after exit.
 
 ### 4.3 Client Core (`comlink-core`)
 
 Platform-independent Rust library:
 
-- Connection state machine (connecting → authenticating → attached → disconnected → reconnecting).
+- SSH client (`russh`): host key verification, public-key auth, exec channel to `comlink-agent bridge` (§6).
+- Connection state machine (connecting → ssh-handshake → attached → disconnected → reconnecting).
 - Exponential backoff reconnect with jitter; immediate retry on network-change events from Android.
-- Client-side terminal model (same VT crate as the agent) that produces a render grid (cells: char, fg, bg, attrs) for the UI.
-- Tracks the last received output sequence number for resume.
+- Client-side terminal model (same VT crate as the agent) that produces a render grid for the UI.
+- Tracks the last received output offset for resume.
 - Input queue: keystrokes typed while disconnected are buffered (bounded) and sent after resume.
+- Activity subscription for all sessions on a host (§8).
 
 ### 4.4 Android App
 
 - Jetpack Compose UI; terminal grid drawn on a `Canvas` with a monospace font.
 - Custom `InputConnection` for the soft keyboard; extra key row (Esc, Ctrl, Alt, Tab, arrows, `|`, `~`, `/`).
 - Hardware keyboard support.
-- Foreground service while a session is attached, to keep the connection alive in background (user-visible notification). When the app is killed, nothing is lost: the agent keeps the session.
-- Screens: host list, session list per host, terminal view, settings.
-- Credentials stored in Android Keystore.
+- Screens: host list, session list per host (with activity state), terminal view, settings.
+- Host entry fields: hostname, **SSH port (default 22)**, username, key, agent command path (default `comlink-agent`).
+- SSH private key generated on the device; stored encrypted with a key held in Android Keystore.
+- Foreground service while sessions are being watched (§8.4).
+- Clipboard integration (§9).
 
 ## 5. Session Persistence and Resume
 
-This is the central mechanism.
-
 ### 5.1 Output sequencing
 
-Every byte of PTY output gets a monotonically increasing 64-bit offset per session. The agent keeps the last N bytes (default 4 MiB, configurable) in a ring buffer indexed by offset.
+Every byte of PTY output gets a monotonically increasing 64-bit offset per session. The holder keeps the last N bytes (default 4 MiB, configurable) in a ring buffer indexed by offset.
 
 ### 5.2 Resume algorithm
 
@@ -135,21 +156,16 @@ On attach, the client sends `Attach { session_id, last_offset }`.
 
 The agent responds:
 
-1. **Incremental resume** — if `last_offset` is still in the ring buffer: send bytes `(last_offset, current]`. The client feeds them into its VT model. Lossless and cheap.
-2. **Snapshot resume** — if `last_offset` is too old, or the client has no state (fresh app start): send a `Snapshot` built from the server-side terminal model:
-   - current screen grid, cursor position, modes (alt screen, application cursor keys, bracketed paste, etc.)
-   - recent scrollback lines (bounded, default 2,000 lines)
-   - the offset the snapshot corresponds to
-   
-   Then stream live output from that offset.
+1. **Incremental resume**: if `last_offset` is still in the ring buffer, send bytes `[last_offset, current)`. The client feeds them into its VT model. Lossless and cheap.
+2. **Snapshot resume**: if `last_offset` is too old, or the client has no state (fresh app start), send a `Snapshot` built from the server-side terminal model (screen, cursor, modes, up to 2,000 scrollback lines, and the offset it corresponds to). Then stream live output from that offset.
 
-Because the server keeps its own terminal model, a snapshot is always available, even if the client was gone for days and gigabytes of output went by.
+Because the server keeps its own terminal model, a snapshot is always available, even if the client was gone for days.
 
 ### 5.3 Acknowledgement and flow control
 
-- The client sends `Ack { offset }` periodically (e.g. every 64 KiB or 200 ms). Used for metrics and to bound unacked data in flight.
-- Implementation (M1): each attached client reads live output from a bounded broadcast channel (256 chunks). A client too slow to keep up overflows the channel; the agent then resyncs it with a replay if it is at most 1 MiB behind, otherwise with a snapshot. `Ack` is accepted but not yet used.
-- Original plan: if unacked data exceeds a window (default 1 MiB), the agent stops sending live bytes and, when the client catches up, may switch to a snapshot instead of replaying everything. This keeps `cat hugefile` from overwhelming a slow mobile link. The PTY itself is never blocked: the shell keeps running at full speed.
+- The client sends `Ack { offset }` periodically (every 64 KiB). Reserved for metrics; not used for flow control.
+- Each attached client reads live output from a bounded queue (256 chunks). A client too slow to keep up overflows the queue; the agent then resyncs it with a replay if it is at most 1 MiB behind, otherwise with a snapshot. This keeps `cat hugefile` from overwhelming a slow mobile link.
+- The PTY is never blocked by slow clients: the shell keeps running at full speed.
 
 ### 5.4 Multiple attached clients
 
@@ -157,32 +173,87 @@ Allowed. All attached clients receive output. Terminal size policy: the most rec
 
 ### 5.5 Input during disconnect
 
-Buffered in the client (max 4 KiB). On resume, sent after the replay/snapshot is applied. Discarded with a UI notice if the user switches session.
+Buffered in the client (max 4 KiB). On resume, sent after the agent confirms `Attach`. Overflow is reported to the UI and the overflowing input is dropped.
 
-## 6. Protocol
+### 5.6 Surviving agent restarts
 
-### 6.1 Transport
+#### 5.6.1 Approach
 
-**v1: WebSocket over TLS 1.3** (binary frames).
+PTY state lives in a **holder** process per session, not in the daemon. The daemon is a stateless router that can be restarted (upgrade, crash, `systemctl restart`) at any time.
+
+```
+daemon (restartable)
+  ├── connects to holder 1  (<runtime>/sessions/1.sock)
+  ├── connects to holder 2
+  └── ...
+holder (survives daemon restarts)
+  owns: PTY master fd, child pid, ring buffer, VT model, activity state
+```
+
+Considered alternative: passing PTY master fds to a new daemon over `SCM_RIGHTS` during a graceful restart. Rejected because it does not cover crashes and loses the ring buffer and VT model unless they are serialized as well.
+
+#### 5.6.2 Holder
+
+- Started by the daemon on `CreateSession` with `setsid()` and in its own process group, so that signals to the daemon do not reach it.
+- Listens on `<runtime>/sessions/<id>.sock`. Accepts connections only from the same UID (checked with `SO_PEERCRED`).
+- Exposes an internal, versioned holder protocol (postcard, length-prefixed): attach/resume, input, resize, kill, activity events. The daemon multiplexes client connections onto it.
+- Writes `<id>.json` on start and on metadata change (name, size, last activity).
+- Keeps running without a daemon. Output continues into the ring buffer and VT model.
+- On child exit: records the exit code, keeps serving resume and snapshot requests until the session is removed or 24 h pass, then deletes its socket and metadata and exits.
+
+#### 5.6.3 Daemon startup and recovery
+
+1. Take `daemon.lock` (exit if another daemon holds it).
+2. Scan `<runtime>/sessions/*.json`.
+3. Connect to each holder socket; perform the holder handshake (version check).
+4. Holders that do not answer: remove their stale socket and metadata (the holder died).
+5. Holders that answer with an incompatible holder protocol version: keep them listed as `incompatible`. The user can still kill them. Rule: the holder protocol only changes in backward-compatible ways within a major version, so this should be rare.
+
+Clients connected through the old daemon see their connection drop and reconnect automatically (§6.4). Because holders kept the ring buffer, the resume is incremental.
+
+#### 5.6.4 Interaction with systemd and reboots
+
+- With a systemd user unit, the default `KillMode=control-group` would kill holders when the daemon is stopped. The daemon therefore starts each holder in its own transient scope (`systemd-run --user --scope`) when systemd is available, else it uses `setsid()` only. The shipped unit file sets `KillMode=process` as an extra safeguard. Needs testing on target distributions (open question §15).
+- Upgrading the binary on disk does not affect running holders (they keep the old executable inode). New sessions use the new binary.
+- An OS reboot ends all processes. Out of scope for v1 (§2.2). Possible later extension: holders periodically save a snapshot and the working directory, and after reboot the session list shows "ended by reboot" with the last screen and a "start a new shell in the same directory" action.
+
+## 6. Transport: SSH
+
+### 6.1 Decision
+
+The app connects with SSH to the user's existing sshd and runs `comlink-agent bridge` over an exec channel. The agent never listens on a network port.
 
 Reasons:
-- Works through most firewalls, proxies, and reverse proxies (can sit behind nginx/Caddy on 443).
-- Mature crates on both sides.
-- Reconnect cost is acceptable because resume is cheap (§5).
 
-**Considered: QUIC (`quinn`)**. Gives connection migration across IP changes and no head-of-line blocking. Deferred to v2 because UDP is often blocked on mobile/corporate networks and the protocol layer (§6.2) is transport-agnostic, so it can be added later as a second transport.
+- Authentication, encryption and host verification come from SSH, which users already run and trust. comlink does not ship its own TLS, certificate pinning or pairing protocol.
+- No new port to open. The SSH port is configurable per host in the app.
+- The exec bridge works even where sshd forbids socket forwarding (`AllowStreamLocalForwarding no`), needs no knowledge of the socket path on the client, and can start the daemon on demand.
 
-### 6.2 Framing
+Considered: `direct-streamlocal@openssh.com` channels to `daemon.sock`. Avoids one process per connection, but needs the socket path and fails under restrictive sshd configs. May be added as an optimization.
 
-Messages are encoded with `postcard` (serde, compact binary). Each WebSocket binary frame carries one message. Protocol version is negotiated in `Hello`.
+Considered and rejected: TLS/WebSocket with custom pairing (v0.2 design). More code, a new network-facing service, and a second key management system.
+
+Cost: each reconnect needs an SSH handshake (TCP + key exchange + auth: about 3–4 round trips) before the comlink `Attach`. Acceptable because resume is cheap (§5); revisit if measurements on mobile links show otherwise.
+
+### 6.2 Connection sequence
+
+1. TCP connect to `host:port` (port from host settings, default 22).
+2. SSH handshake. Host key checked against the app's known-hosts store (§7.1).
+3. Public-key authentication with the device key (§7.2).
+4. Open a session channel and `exec` `comlink-agent bridge` (command configurable per host, e.g. `~/.cargo/bin/comlink-agent bridge`).
+5. The bridge connects to `daemon.sock`, starting the daemon first if needed, then copies bytes in both directions.
+6. comlink protocol: `Hello` → `HelloAck` → requests.
+
+### 6.3 Framing
+
+Messages are encoded with `postcard`. On the byte stream each message is prefixed with its length as a `u32` big-endian. Maximum frame size: 16 MiB (larger frames close the connection). The same framing is used on the daemon socket and the holder sockets.
 
 Client → Agent:
 
 | Message | Fields | Purpose |
 |---|---|---|
 | `Hello` | `protocol_version`, `client_name` | Start handshake |
-| `AuthResponse` | `device_id`, `signature` | Answer challenge (M3) |
-| `ListSessions` | — | Enumerate sessions |
+| `ListSessions` | — | Enumerate sessions (includes activity) |
 | `CreateSession` | `name?`, `cols`, `rows`, `command?`, `env?` | New PTY session |
 | `Attach` | `session_id`, `last_offset?`, `cols`, `rows` | Attach / resume |
 | `Detach` | `session_id` | Detach without killing |
@@ -190,133 +261,224 @@ Client → Agent:
 | `Resize` | `session_id`, `cols`, `rows` | Window size change |
 | `Ack` | `session_id`, `offset` | Output received up to offset |
 | `KillSession` | `session_id` | Terminate a session, or remove an exited one |
+| `WatchActivity` | `enabled` | Receive `ActivityChanged` / `Notification` for all sessions (§8) |
 | `Ping` | `nonce` | Liveness |
 
 Agent → Client:
 
 | Message | Fields | Purpose |
 |---|---|---|
-| `HelloAck` | `protocol_version`, `agent_version`, `challenge` (M3) | Handshake + auth challenge |
-| `AuthResult` | `ok`, `reason?` | Auth outcome (M3) |
-| `SessionList` | `[SessionInfo]` | id, name, created_at, last_active, size, attached_clients, exited |
+| `HelloAck` | `protocol_version`, `agent_version` | Handshake |
+| `SessionList` | `[SessionInfo]` | id, name, created_at, last_active, size, attached_clients, exited, activity |
 | `SessionCreated` | `SessionInfo` | Reply to `CreateSession` |
 | `Attached` | `session_id`, `mode: Incremental \| Snapshot` | Attach result |
 | `Detached` | `session_id` | Reply to `Detach` |
 | `Snapshot` | `session_id`, `offset`, `cols`, `rows`, `data` | Full state (see below) |
 | `Output` | `session_id`, `offset`, `bytes` | PTY output starting at offset |
-| `SessionExited` | `session_id`, `exit_code` | Shell ended |
+| `SessionExited` | `session_id`, `exit_code` | Process ended |
 | `SessionKilled` | `session_id` | Reply to `KillSession` |
+| `ActivityChanged` | `session_id`, `Activity` | Activity state change (§8) |
+| `Notification` | `session_id`, `title?`, `body` | Program-requested notification (§8) |
+| `Clipboard` | `session_id`, `data` | Program-requested clipboard write (§9) |
 | `Pong` | `nonce` | Liveness |
 | `Error` | `code`, `message` | Error |
 
-Snapshot encoding: `data` is a stream of terminal escape sequences that, written to a freshly reset terminal of `cols` x `rows`, reproduces scrollback, screen, cursor and input modes (full reset, scrollback lines, alternate-screen switch if active, then `vt100::Screen::state_formatted()`). This lets the CLI write a snapshot straight to the local terminal and the app feed it into its own VT model, with no separate cell format. Limitation: while the alternate screen is active, the main screen underneath is not transferred.
+Snapshot encoding: `data` is a stream of terminal escape sequences that, written to a freshly reset terminal of `cols` x `rows`, reproduces scrollback, screen, cursor and input modes (full reset, scrollback lines, alternate-screen switch if active, then `vt100::Screen::state_formatted()`). The CLI writes it straight to the local terminal; the app feeds it into its VT model. Limitation: while the alternate screen is active, the main screen underneath is not transferred. A `Snapshot` may arrive mid-stream (flow-control resync, §5.3); clients must handle it at any time.
 
-A `Snapshot` may also arrive mid-stream (flow-control resync, §5.3); clients must handle it at any time.
+### 6.4 Liveness and reconnect
 
-### 6.3 Liveness
-
-- `Ping` every 15 s from the client; connection considered dead after 2 missed `Pong`s (45 s).
-- On Android network change (`ConnectivityManager.NetworkCallback`), the client drops the socket immediately and reconnects instead of waiting for timeout.
+- SSH keepalive every 15 s; comlink `Ping` every 15 s; connection considered dead after 45 s without any message.
+- On Android network change (`ConnectivityManager.NetworkCallback`), the client drops the connection immediately and reconnects instead of waiting for the timeout.
+- Reconnect: backoff from 250 ms up to 30 s with jitter; reset after a successful attach.
 
 ## 7. Security
 
-### 7.1 Transport
+### 7.1 Host verification
 
-- TLS 1.3 only (`rustls`).
-- The agent generates a self-signed certificate on first start. The app pins the certificate's SHA-256 fingerprint at pairing time (TOFU with explicit confirmation). Optionally, a CA-issued certificate can be used when the agent is behind a reverse proxy.
+- The app keeps its own known-hosts store (host, port, key type, SHA-256 fingerprint).
+- First connection: the app shows the fingerprint and requires explicit confirmation (TOFU). The user can compare it with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the server.
+- Changed host key: connection refused, with a warning screen. No "continue anyway" button; the user must delete the old entry explicitly.
 
-### 7.2 Device authentication
+### 7.2 Client authentication
 
-Per-device Ed25519 key pairs. No passwords.
-
-Pairing flow:
-
-1. On the server: `comlink-agent pair` prints a one-time pairing code (and a QR code) containing `host:port`, certificate fingerprint, and a short-lived token (valid 5 minutes, single use).
-2. The app scans the QR / enters the code, generates an Ed25519 key pair in Android Keystore (or in app storage, encrypted by Keystore if Ed25519 is not supported by the device's Keystore), connects, presents the token and its public key.
-3. The agent stores the public key in `~/.config/comlink/devices.toml` with a device name.
-4. Subsequent connections: challenge–response signature over `(challenge || session transcript hash)`.
-
-Revocation: `comlink-agent devices list` / `comlink-agent devices revoke <id>`.
+- The app generates an Ed25519 key pair per device. The private key is stored encrypted with an AES key held in Android Keystore (Keystore itself does not support Ed25519 on all API levels).
+- The app shows the public key in OpenSSH format (copy / share / QR) for the user to add to `~/.ssh/authorized_keys` on the server.
+- Optional: importing an existing private key (with passphrase).
+- Password authentication is not supported (no password storage).
+- Revocation: remove the line from `authorized_keys`. The key comment includes the device name to make this easy.
 
 ### 7.3 Agent hardening
 
 - Runs as the invoking user; never requires root.
-- Binds to `127.0.0.1` by default; exposing to the network is an explicit config change (`listen = "0.0.0.0:7443"`). Recommended deployment: behind a VPN (WireGuard / Tailscale) or reverse proxy.
-- Rate limiting on failed auth attempts per source IP.
-- Config and key files created with mode `0600`; agent refuses to start if they are group/world-readable.
-- No secrets in logs.
+- No network listener. Only Unix sockets in a `0700` directory; every socket accept checks `SO_PEERCRED` UID equals the agent's UID.
+- Config and metadata files created with mode `0600`.
+- No secrets in logs. Terminal output is never logged.
+- OSC 52 clipboard reads (`?` queries) are always refused (§9).
 
-## 8. Configuration
+## 8. Activity Detection and Notifications
 
-`~/.config/comlink/agent.toml`:
+### 8.1 States
+
+Each session has an activity state, maintained by its holder:
+
+| State | Meaning |
+|---|---|
+| `Idle` | At a shell prompt; nothing running. |
+| `Working` | A command is running. |
+| `WaitingInput` | A command is running and appears to wait for the user. |
+| `Done` | A command finished since the user last looked (`exit_code`, `duration`). Becomes `Idle` when a client attaches. |
+| `Exited` | The session's process exited. |
+| `Unknown` | No signals available (e.g. shell integration not installed). |
+
+`Activity` message fields: `state`, `since` (Unix time), `command?` (from shell integration, truncated to 200 chars), `exit_code?`, `duration_ms?`, `source` (which signal set the state).
+
+### 8.2 Signals
+
+The holder's VT parser extracts these from PTY output (vt100 `Callbacks`: `unhandled_osc`, `audible_bell`). Listed by priority:
+
+1. **Explicit comlink state**, for programs and AI agents that want to report precisely: `OSC 7737 ; state=<working|waiting|done> [; msg=<text>] ST`. The number 7737 is chosen to avoid known OSC codes; to be re-checked before release (open question §15).
+2. **Shell integration (OSC 133)**, the de facto standard also used by other terminals:
+   - `OSC 133;A` prompt start → `Idle` (or `Done` if a command just ended)
+   - `OSC 133;C` command start → `Working`
+   - `OSC 133;D;<exit>` command end → `Done` with exit code
+   - Optional command text via `OSC 633;E;<cmd>` style extension or the comlink snippet's own `OSC 7737;cmd=<text>`.
+3. **Notifications**: `OSC 9 ; <body>` and `OSC 777 ; notify ; <title> ; <body>` → `Notification` event (rate limited: 1 per session per 5 s).
+4. **Bell** (`BEL` outside an OSC) → `Notification` with body "Bell" (rate limited as above).
+5. **Heuristic for `WaitingInput`** (Linux only): while `Working`, if there has been no output for 3 s and the PTY's foreground process group (`tcgetpgrp`) has a process blocked reading the terminal (`/proc/<pid>/wchan` is `n_tty_read` or `wait_woken`), set `WaitingInput`. Checked every 1 s while `Working`. Accuracy needs verification (open question §15). Disabled where `/proc` is unavailable.
+
+Shell integration: `comlink-agent shell-init <bash|zsh|fish>` prints a snippet that emits OSC 133 (and command text). The user adds `eval "$(comlink-agent shell-init bash)"` to their rc file. Automatic injection is not done in v1 (modifying user shells silently is surprising).
+
+### 8.3 Delivery
+
+- `SessionInfo.activity` in `SessionList`.
+- After `WatchActivity { enabled: true }`, the daemon sends `ActivityChanged` and `Notification` for every session, attached or not. This is cheap: a few bytes per state change.
+- The daemon aggregates holder events; holders keep the current state, so it survives daemon restarts.
+
+### 8.4 Android behavior
+
+- Session list shows a state badge per session.
+- System notification when a session enters `WaitingInput`, enters `Done` after running longer than a threshold (default 10 s), or emits a `Notification`. Tapping opens that session.
+- Per-host and per-session notification settings (all / waiting only / off).
+- Background delivery in v1: a foreground service keeps one SSH connection per watched host with `WatchActivity` enabled. Shown as a persistent notification ("Watching 2 hosts"). The user can stop it. When the app is killed or the service is stopped, no notifications arrive; the sessions keep running.
+- Push delivery while the app is not running is not in v1. Options compatible with the self-hosted goal are listed in §15. Google FCM is excluded because it requires a Google-operated service and a Firebase project.
+
+## 9. Clipboard Integration
+
+### 9.1 Remote → phone (OSC 52)
+
+- Programs (tmux, Neovim, `osc52` scripts) write `OSC 52 ; c ; <base64> ST` to set the clipboard.
+- The holder decodes it (vt100 `copy_to_clipboard` callback), limits it to 1 MiB, and emits `Clipboard { session_id, data }` to attached clients only.
+- The app writes to Android `ClipboardManager`. Policy setting per host: `allow` | `ask` | `deny` (default `ask`: a snackbar "Session wants to copy N characters" with Allow).
+- OSC 52 sequences are removed from the output stream sent to the app's VT model and are not included in snapshots, so they are not replayed on resume.
+- The CLI client passes `Clipboard` data to the local terminal as OSC 52, so copy works through `comlink-cli` too.
+
+### 9.2 Phone → remote
+
+- Paste is regular `Input`, wrapped in bracketed-paste markers when the remote program enabled bracketed paste mode.
+- Clipboard reads by remote programs (`OSC 52 ; c ; ?`) are always refused: a remote program must not be able to read the phone's clipboard.
+
+### 9.3 Out of scope (v1)
+
+- Images and rich text.
+- Syncing a remote system clipboard (X11/Wayland) without OSC 52.
+
+## 10. Configuration
+
+`~/.config/comlink/agent.toml` (all optional):
 
 ```toml
-listen = "127.0.0.1:7443"
 shell = "/bin/bash"            # default: $SHELL
 scrollback_bytes = 4194304     # ring buffer per session
 snapshot_scrollback_lines = 2000
 max_sessions = 32
 idle_timeout = "0"             # 0 = never
 resize_policy = "latest"       # latest | smallest
+runtime_dir = ""               # default: $XDG_RUNTIME_DIR/comlink
+
+[activity]
+waiting_heuristic = true       # §8.2 item 5
+waiting_quiet_secs = 3
+notification_rate_limit_secs = 5
+
+[clipboard]
+max_bytes = 1048576
 ```
 
-## 9. Error Handling and Edge Cases
+App-side per-host settings: hostname, SSH port, username, key, agent command, clipboard policy, notification policy.
+
+## 11. Error Handling and Edge Cases
 
 | Case | Behavior |
 |---|---|
-| App killed | Session continues; next launch attaches with snapshot resume. |
-| Network switch (Wi-Fi ↔ LTE) | Client reconnects immediately; incremental resume. |
+| App killed | Sessions continue; next launch attaches with snapshot resume. |
+| Network switch (Wi-Fi ↔ LTE) | Client reconnects immediately (new SSH connection); incremental resume. |
 | Client offline for a long time | Ring buffer overflowed → snapshot resume. |
-| Huge output burst | Flow-control window; client receives snapshot instead of full replay. |
-| Shell exits | `SessionExited` sent to attached clients; session marked exited, kept in list until acknowledged or 24 h pass. |
-| Agent restarts | Sessions lost (v1). Clients see session-not-found and offer to create a new one. |
+| Huge output burst | Slow client is resynced with a snapshot instead of a full replay. |
+| Process exits | `SessionExited` sent; session kept in list until removed or 24 h pass. |
+| Daemon restarts / crashes | Holders keep sessions; clients reconnect; incremental resume. |
+| Holder crashes | That session is lost; the daemon removes it on its next scan. |
+| OS reboot | All sessions lost (v1). |
+| `comlink-agent` not installed / not in `PATH` on the server | Exec fails; the app shows the error and the agent-command setting. |
+| SSH host key changed | Connection refused with a warning (§7.1). |
+| Key not in `authorized_keys` | Auth fails; the app shows the public key to install. |
 | Protocol version mismatch | `Error { code: VersionMismatch }`; app shows upgrade notice. |
 | Two clients, different sizes | `resize_policy` decides; the other client renders with clipping/padding. |
 
-## 10. Testing Strategy
+## 12. Testing Strategy
 
-1. Unit tests for `comlink-proto` codec (round-trip, fuzzing with `cargo-fuzz`).
-2. Unit tests for the ring buffer and resume decision logic.
-3. Integration tests: spawn agent in-process, connect a headless `comlink-core` client, run commands, drop the connection, resume, assert screen equality between server and client VT models.
-4. Network fault injection (latency, drops) using a proxy in tests.
-5. A desktop CLI client (`comlink-cli`, built on `comlink-core`) for manual testing without Android.
-6. Android: instrumentation tests for input handling; manual tests on real devices for IME behavior.
+1. Unit tests for `comlink-proto` codec (round-trip; fuzzing with `cargo-fuzz`).
+2. Unit tests for the ring buffer, resume decision logic, OSC parsing (133, 9, 777, 52, 7737) and the activity state machine.
+3. Integration tests: daemon and holders in-process or as child processes, a headless `comlink-core` client over the Unix socket; run commands, drop the connection, resume, compare screens.
+4. Restart test: kill the daemon with SIGKILL while a client is attached and output is streaming; start a new daemon; assert that the session is listed and the client resumes incrementally with no lost bytes.
+5. SSH test: run an `sshd` in a container in CI, connect with `comlink-core`'s SSH client, exercise the bridge, host-key change refusal and auth failure.
+6. Network fault injection (latency, drops) using a proxy in tests.
+7. `comlink-cli` for manual testing without Android.
+8. Android: instrumentation tests for input handling; manual tests on real devices for IME behavior and background notification delivery.
 
-## 11. Future Work
+## 13. Future Work
 
-- QUIC transport with connection migration.
+- Scripting CLI (`run --label`, `wait`, `capture`, `send`, event stream) so that scripts and AI agents can drive sessions. Not decided; needs discussion.
+- `direct-streamlocal` channels instead of the exec bridge (§6.1).
+- Self-hosted push delivery while the app is not running (§15).
+- Restore screen and working directory after an OS reboot (§5.6.4).
+- QUIC or mosh-style UDP transport with connection migration.
 - Local-echo prediction for high-latency links.
-- Per-session holder process so sessions survive agent upgrades/restarts.
 - Session sharing (read-only viewers).
 - File upload/download via the existing channel.
 - iOS / desktop clients reusing `comlink-core`.
 
-## 12. Milestones
+## 14. Milestones
 
 | # | Deliverable | Done when |
 |---|---|---|
-| M1 | `comlink-proto` + `comlink-agent` with PTY sessions, ring buffer, WebSocket (plain, loopback only) | Agent runs; sessions listed and created via test client |
-| M2 | `comlink-core` + `comlink-cli` with resume (incremental + snapshot) | Kill CLI, reconnect, screen restored |
-| M3 | TLS, device pairing and Ed25519 auth; lift the loopback-only restriction | Unpaired client rejected; paired client connects over TLS |
-| M4 | Android app: host list, terminal view, IME, extra keys | Usable shell on a phone |
-| M5 | Android foreground service, network-change reconnect, polish | Wi-Fi↔LTE switch keeps session usable |
+| M1 | `comlink-proto` + agent with PTY sessions, ring buffer, snapshots | Done (over loopback WebSocket; replaced in M3) |
+| M2 | `comlink-core` + `comlink-cli` with resume (incremental + snapshot) | Done |
+| M3 | Unix-socket daemon, length-prefixed framing, `bridge` subcommand, SSH client in `comlink-core` (`russh`, known hosts, key auth, configurable port); CLI `--ssh user@host:port`. WebSocket/TCP listener removed. | `comlink-cli --ssh` resumes a session through a real sshd; host key change is refused |
+| M4 | Holder processes; daemon recovery scan; systemd unit | SIGKILL of the daemon during output → session survives, client resumes incrementally |
+| M5 | Activity detection (OSC 133/7737/9/777, bell, heuristic), `WatchActivity`, OSC 52 `Clipboard`, `shell-init` | `comlink-cli list` shows states; `comlink-cli watch` prints notifications; OSC 52 reaches the local terminal |
+| M6 | Android app: host list (with port), known hosts, key generation, terminal view, IME, extra keys, clipboard | Usable shell on a phone through SSH |
+| M7 | Android foreground service, activity notifications, network-change reconnect, polish | Wi-Fi↔LTE switch keeps the session usable; a waiting command raises a notification with the app in background |
 
-## 13. Open Questions
+## 15. Open Questions
 
-1. ~~VT crate choice~~: `vt100` chosen in M1. Its `state_formatted()` gives a ready-made snapshot encoding. Revisit `alacritty_terminal` if rendering fidelity on Android is insufficient.
-2. Ed25519 support in Android Keystore varies by API level; fallback storage strategy needs confirmation on target min SDK.
-3. Minimum Android version (proposal: API 26 / Android 8.0).
+1. Minimum Android version (proposal: API 26 / Android 8.0).
+2. `russh` maturity on Android (key exchange algorithms supported by common sshd configurations, behavior under network loss). Needs a spike at the start of M3.
+3. Holder survival under systemd on target distributions (`systemd-run --user --scope` availability, `KillMode`). Needs testing in M4.
+4. Accuracy of the `WaitingInput` heuristic (`wchan` values differ between kernels and for programs that read stdin via `poll`/`epoll`). Needs measurement in M5; may stay opt-in.
+5. OSC number for explicit comlink state (7737): confirm it does not collide with codes used by other terminals.
+6. Push delivery while the app is not running, compatible with self-hosting: UnifiedPush with a self-hosted ntfy server, or nothing (foreground service only). Decide after M7.
+7. ~~VT crate choice~~: `vt100` chosen in M1.
 
-## 14. Implementation Status
+## 16. Implementation Status
 
 | Milestone | Status | Notes |
 |---|---|---|
-| M1 | Done | TLS moved to M3 so that certificate pinning and pairing land together. Until then the agent refuses to bind non-loopback addresses; use an SSH tunnel (`ssh -L 7443:127.0.0.1:7443 host`). |
+| M1 | Done | Uses a loopback-only WebSocket listener, written before the SSH decision (v0.3). Replaced in M3. |
 | M2 | Done | `comlink-cli` attaches with auto-reconnect; detach with `Ctrl-]`. |
-| M3–M5 | Not started | |
+| M3–M7 | Not started | |
 
-Deviations from the sections above, all in M1/M2:
+Deviations in M1/M2 from the sections above:
 
-- Configuration is via command-line flags; `agent.toml` (§8) is not read yet.
-- Exited sessions are kept until `KillSession` or 24 h after exit.
+- Single process: no holders yet, so sessions do not survive agent restarts (M4).
+- Configuration via command-line flags; `agent.toml` is not read yet.
 - Session IDs are sequential integers; they are not secrets.
