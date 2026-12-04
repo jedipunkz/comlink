@@ -10,79 +10,132 @@ fn nz(v: u16) -> NonZeroU16 {
     NonZeroU16::new(v).unwrap_or(NonZeroU16::MIN)
 }
 
-/// Client-side terminal model and resume position.
-pub struct TerminalState {
-    parser: vt100::Parser,
-    /// Offset of the next expected output byte; `None` before the first
-    /// snapshot/output (forces a snapshot resume).
+/// Resume position of one attached session: which output offset comes next.
+///
+/// De-duplicates replayed output and detects gaps; independent of whether
+/// the output is rendered by a [`TerminalState`] or passed through raw.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OffsetTracker {
+    /// `None` before the first snapshot/output (forces a snapshot resume).
     offset: Option<u64>,
 }
 
-/// What applying a server message changed.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Applied<'a> {
-    /// Terminal was reset and `data` drawn (snapshot).
-    Reset(&'a [u8]),
-    /// New output bytes (already de-duplicated).
-    Output(&'a [u8]),
-    /// Output that was entirely already seen.
-    Duplicate,
-}
-
-impl TerminalState {
-    pub fn new(cols: u16, rows: u16) -> Self {
-        Self {
-            parser: vt100::Parser::new(nz(rows), nz(cols), SCROLLBACK_LINES),
-            offset: None,
-        }
-    }
-
+impl OffsetTracker {
     pub fn offset(&self) -> Option<u64> {
         self.offset
     }
 
-    pub fn screen(&self) -> &vt100::Screen {
-        self.parser.screen()
+    /// A snapshot at `offset` replaces all previous state.
+    pub fn reset(&mut self, offset: u64) {
+        self.offset = Some(offset);
     }
 
-    pub fn resize(&mut self, cols: u16, rows: u16) {
-        self.parser.set_size(nz(rows), nz(cols));
-    }
-
-    /// Forget the resume position, forcing a snapshot on next attach.
-    pub fn invalidate(&mut self) {
-        self.offset = None;
-    }
-
-    pub fn apply_snapshot<'a>(&mut self, snapshot: &'a Snapshot) -> Applied<'a> {
-        let (rows, cols) = self.parser.screen().size();
-        self.parser = vt100::Parser::new(nz(snapshot.rows), nz(snapshot.cols), SCROLLBACK_LINES);
-        self.parser.process(&snapshot.data);
-        if (rows.get(), cols.get()) != (snapshot.rows, snapshot.cols) {
-            self.parser.set_size(rows, cols);
-        }
-        self.offset = Some(snapshot.offset);
-        Applied::Reset(&snapshot.data)
-    }
-
-    /// Apply output starting at `offset`.
+    /// The part of `bytes` (starting at `offset`) not seen yet.
     ///
     /// Output before the first snapshot is accepted as the starting point.
     /// Returns `Err(OutputGap)` if bytes are missing; the caller should
     /// re-attach with [`offset`](Self::offset).
-    pub fn apply_output<'a>(&mut self, offset: u64, bytes: &'a [u8]) -> Result<Applied<'a>, Error> {
+    pub fn accept<'a>(&mut self, offset: u64, bytes: &'a [u8]) -> Result<&'a [u8], Error> {
         let have = self.offset.unwrap_or(offset);
         if offset > have {
             return Err(Error::OutputGap { have, got: offset });
         }
         let end = offset + bytes.len() as u64;
         if end <= have && self.offset.is_some() {
-            return Ok(Applied::Duplicate);
+            return Ok(&[]);
         }
-        let new = &bytes[(have - offset) as usize..];
-        self.parser.process(new);
         self.offset = Some(end);
-        Ok(Applied::Output(new))
+        Ok(&bytes[(have - offset) as usize..])
+    }
+}
+
+/// Rows of the screen that changed since the last [`TerminalState::take_damage`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Damage {
+    /// Everything must be redrawn (reset, resize or first call).
+    pub full: bool,
+    /// Changed visible rows, ascending. Empty when `full`.
+    pub rows: Vec<u16>,
+    /// Cursor position `(row, col)` and visibility now.
+    pub cursor: (u16, u16),
+    pub cursor_visible: bool,
+}
+
+/// Client-side terminal model for UIs that render cells themselves.
+///
+/// Feed it with [`reset`](Self::reset) and [`process`](Self::process); a UI
+/// asks for [`take_damage`](Self::take_damage) once per frame and redraws
+/// only the rows it reports.
+pub struct TerminalState {
+    parser: vt100::Parser,
+    /// Visible rows as last reported by `take_damage`.
+    drawn: Vec<String>,
+    full_redraw: bool,
+}
+
+impl TerminalState {
+    pub fn new(cols: u16, rows: u16) -> Self {
+        Self {
+            parser: vt100::Parser::new(nz(rows), nz(cols), SCROLLBACK_LINES),
+            drawn: Vec::new(),
+            full_redraw: true,
+        }
+    }
+
+    pub fn screen(&self) -> &vt100::Screen {
+        self.parser.screen()
+    }
+
+    /// `(cols, rows)`.
+    pub fn size(&self) -> (u16, u16) {
+        let (rows, cols) = self.parser.screen().size();
+        (cols.get(), rows.get())
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        self.parser.set_size(nz(rows), nz(cols));
+        self.full_redraw = true;
+    }
+
+    /// Replace the state with a snapshot, keeping the local size.
+    pub fn reset(&mut self, snapshot: &Snapshot) {
+        let (rows, cols) = self.parser.screen().size();
+        self.parser = vt100::Parser::new(nz(snapshot.rows), nz(snapshot.cols), SCROLLBACK_LINES);
+        self.parser.process(&snapshot.data);
+        if (rows.get(), cols.get()) != (snapshot.rows, snapshot.cols) {
+            self.parser.set_size(rows, cols);
+        }
+        self.full_redraw = true;
+    }
+
+    pub fn process(&mut self, bytes: &[u8]) {
+        self.parser.process(bytes);
+    }
+
+    /// What changed on the visible screen since the previous call.
+    pub fn take_damage(&mut self) -> Damage {
+        let screen = self.parser.screen();
+        let (_, cols) = screen.size();
+        let now: Vec<String> = screen.rows_formatted(0, cols.get()).collect();
+        let full = self.full_redraw || now.len() != self.drawn.len();
+        let rows = if full {
+            Vec::new()
+        } else {
+            (0..now.len())
+                .filter(|&i| now[i] != self.drawn[i])
+                .map(|i| i as u16)
+                .collect()
+        };
+        let cursor = screen.cursor_position();
+        let cursor_visible = !screen.hide_cursor();
+        self.drawn = now;
+        self.full_redraw = false;
+        Damage {
+            full,
+            rows,
+            cursor,
+            cursor_visible,
+        }
     }
 }
 
@@ -91,33 +144,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dedupes_and_detects_gaps() {
-        let mut t = TerminalState::new(20, 5);
-        assert_eq!(t.apply_output(0, b"abc").unwrap(), Applied::Output(b"abc"));
-        assert_eq!(t.apply_output(1, b"bcde").unwrap(), Applied::Output(b"de"));
-        assert_eq!(t.apply_output(0, b"ab").unwrap(), Applied::Duplicate);
+    fn tracker_dedupes_and_detects_gaps() {
+        let mut t = OffsetTracker::default();
+        assert_eq!(t.accept(0, b"abc").unwrap(), b"abc");
+        assert_eq!(t.accept(1, b"bcde").unwrap(), b"de");
+        assert_eq!(t.accept(0, b"ab").unwrap(), b"");
         assert!(matches!(
-            t.apply_output(9, b"x"),
+            t.accept(9, b"x"),
             Err(Error::OutputGap { have: 5, got: 9 })
         ));
         assert_eq!(t.offset(), Some(5));
-        assert_eq!(t.screen().contents(), "abcde");
+        t.reset(100);
+        assert_eq!(t.accept(100, b"!").unwrap(), b"!");
+        assert_eq!(t.offset(), Some(101));
     }
 
     #[test]
-    fn snapshot_resets_state() {
+    fn snapshot_resets_terminal() {
         let mut t = TerminalState::new(20, 5);
-        t.apply_output(0, b"old").unwrap();
+        t.process(b"old");
         let snap = Snapshot {
             offset: 100,
             cols: 20,
             rows: 5,
             data: b"\x1bcnew".to_vec(),
         };
-        assert!(matches!(t.apply_snapshot(&snap), Applied::Reset(_)));
+        t.reset(&snap);
         assert_eq!(t.screen().contents(), "new");
-        assert_eq!(t.offset(), Some(100));
-        assert_eq!(t.apply_output(100, b"!").unwrap(), Applied::Output(b"!"));
+        t.process(b"!");
         assert_eq!(t.screen().contents(), "new!");
+    }
+
+    #[test]
+    fn damage_reports_changed_rows() {
+        let mut t = TerminalState::new(10, 4);
+        assert!(t.take_damage().full);
+        t.process(b"a\r\n\r\nc");
+        let d = t.take_damage();
+        assert!(!d.full);
+        assert_eq!(d.rows, vec![0, 2]);
+        assert_eq!(d.cursor, (2, 1));
+        assert!(t.take_damage().rows.is_empty());
+        t.resize(12, 4);
+        assert!(t.take_damage().full);
     }
 }
