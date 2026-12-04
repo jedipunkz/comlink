@@ -110,7 +110,7 @@ fun SessionsScreen(app: ComlinkApp, hostId: String, onOpen: (String) -> Unit, on
                     icon = { Icon(Icons.Filled.Add, null) },
                     onClick = {
                         scope.launch {
-                            val client = conn?.ffi ?: return@launch
+                            val client = conn.ffi ?: return@launch
                             try {
                                 onOpen(client.createSession(null, 80u, 24u).id)
                             } catch (e: Exception) {
