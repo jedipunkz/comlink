@@ -22,6 +22,9 @@ allow = [
     "ISC",
     "Unicode-3.0",
     "Zlib",
+    # UniFFI (comlink-ffi, DESIGN.md §4.1). Weak, file-level copyleft: it
+    # applies to UniFFI's own files only, which comlink uses unmodified.
+    "MPL-2.0",
 ]
 
 [bans]
