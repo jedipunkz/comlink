@@ -1,6 +1,6 @@
 # comlink — Design Document
 
-Status: Draft v0.3 (M1/M2 implemented, see §17)
+Status: Draft v0.3 (M1–M3 implemented, see §17)
 Date: 2026-12-04
 
 Changes from v0.2:
@@ -521,12 +521,16 @@ App-side per-host settings: hostname, SSH port, username, key, agent command, cl
 
 | Milestone | Status | Notes |
 |---|---|---|
-| M1 | Done | Uses a loopback-only WebSocket listener, written before the SSH decision (v0.3). Replaced in M3. |
+| M1 | Done | |
 | M2 | Done | `comlink-cli` attaches with auto-reconnect; detach with `Ctrl-]`. |
-| M3–M8 | Not started | |
+| M3 | Done | SSH via `russh` (ring backend, chosen over aws-lc-rs for simpler Android cross-compilation). Daemon on a Unix socket with `SO_PEERCRED` check; `bridge` auto-starts it. WebSocket/TCP removed. |
+| M4–M8 | Not started | |
 
-Deviations in M1/M2 from the sections above:
+Deviations from the sections above:
 
-- Single process: no holders yet, so sessions do not survive agent restarts (M4).
-- Configuration via command-line flags; `agent.toml` is not read yet.
+- Single daemon process: no holders yet, so sessions do not survive daemon restarts (M4).
+- Configuration via command-line flags; `agent.toml` is not read yet. A daemon auto-started by `bridge` uses default settings.
+- The CLI's local mode runs `comlink-agent bridge` as a subprocess (an extra `Endpoint::Command` transport not described in §6); it is also what the bridge tests use.
+- Passphrase-protected key files are not prompted for in the CLI; use ssh-agent.
+- Host certificates (`@cert-authority`) are not supported; plain host keys only.
 - Session IDs are sequential integers; they are not secrets.
