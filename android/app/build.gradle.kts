@@ -46,7 +46,9 @@ abstract class UniffiBindgen : DefaultTask() {
             workingDir = root
             commandLine("cargo", "build", "-p", "comlink-ffi", "--lib", "--locked")
         }
-        val lib = root.resolve("target/debug/libcomlink_ffi.so")
+        // The host build of the library, read for its UniFFI metadata.
+        val ext = if (System.getProperty("os.name").startsWith("Mac")) "dylib" else "so"
+        val lib = root.resolve("target/debug/libcomlink_ffi.$ext")
         exec.exec {
             workingDir = root
             commandLine(
