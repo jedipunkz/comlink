@@ -6,13 +6,11 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-comlink-proto = { version = "0.1.0", path = "../comlink-proto" }
-futures-util = "0.3.34"
+comlink-proto = { version = "0.1.0", path = "../comlink-proto", features = ["io"] }
+russh = { version = "0.63.1", default-features = false, features = ["ring", "flate2", "rsa"] }
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["net", "time", "sync", "macros", "rt"] }
-tokio-tungstenite = "0.30.0"
+tokio = { version = "1.54.1", features = ["net", "time", "sync", "macros", "rt", "io-util", "process"] }
 vt100 = "0.18.1"
 
 [dev-dependencies]
-comlink-agent = { path = "../comlink-agent" }
 tokio = { version = "1.54.1", features = ["full"] }

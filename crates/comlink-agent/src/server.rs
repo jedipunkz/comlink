@@ -1,17 +1,17 @@
-//! WebSocket server and per-connection protocol handling (DESIGN.md §6).
+//! Unix-socket server and per-connection protocol handling (DESIGN.md §6).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use comlink_proto::frame::{read_frame, write_frame};
 use comlink_proto::{
     ClientMsg, ErrorCode, PROTOCOL_VERSION, ResumeMode, ServerMsg, SessionId, decode, encode,
 };
-use futures_util::{SinkExt, StreamExt};
-use tokio::net::{TcpListener, TcpStream};
+use nix::unistd::Uid;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::net::UnixListener;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::error::{Error as WsError, ProtocolError};
 
 use crate::session::{Event, Resume, Session, SessionManager, SpawnRequest};
 
@@ -23,16 +23,36 @@ const OUT_QUEUE: usize = 1024;
 /// instead of a replay (DESIGN.md §5.3).
 const LAG_REPLAY_LIMIT: usize = 1024 * 1024;
 
-pub async fn serve(listener: TcpListener, manager: Arc<SessionManager>) -> std::io::Result<()> {
+/// Accept connections on `listener`. Peers with a different UID are refused.
+pub async fn serve(listener: UnixListener, manager: Arc<SessionManager>) -> std::io::Result<()> {
+    let my_uid = Uid::current().as_raw();
+    let mut next_conn = 0u64;
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, _) = listener.accept().await?;
+        next_conn += 1;
+        let conn_id = next_conn;
+        match stream.peer_cred() {
+            Ok(cred) if cred.uid() == my_uid => {}
+            Ok(cred) => {
+                tracing::warn!(
+                    conn = conn_id,
+                    uid = cred.uid(),
+                    "refused connection from another user"
+                );
+                continue;
+            }
+            Err(e) => {
+                tracing::warn!(conn = conn_id, error = %e, "cannot read peer credentials; refused");
+                continue;
+            }
+        }
         let manager = Arc::clone(&manager);
         tokio::spawn(async move {
-            tracing::info!(%peer, "connection opened");
+            tracing::info!(conn = conn_id, "connection opened");
             if let Err(e) = handle_connection(stream, manager).await {
-                tracing::warn!(%peer, error = %e, "connection error");
+                tracing::warn!(conn = conn_id, error = %e, "connection error");
             }
-            tracing::info!(%peer, "connection closed");
+            tracing::info!(conn = conn_id, "connection closed");
         });
     }
 }
@@ -57,13 +77,15 @@ fn error(code: ErrorCode, message: impl Into<String>) -> ServerMsg {
     }
 }
 
-async fn handle_connection(stream: TcpStream, manager: Arc<SessionManager>) -> anyhow::Result<()> {
-    stream.set_nodelay(true)?;
-    let ws = tokio_tungstenite::accept_async(stream).await?;
-    let (mut sink, mut source) = ws.split();
+/// Serve one client over any byte stream (Unix socket, test pipe).
+pub async fn handle_connection<S>(stream: S, manager: Arc<SessionManager>) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
+    let (mut reader, mut writer) = tokio::io::split(stream);
     let (out_tx, mut out_rx) = mpsc::channel::<ServerMsg>(OUT_QUEUE);
 
-    let writer = tokio::spawn(async move {
+    let writer_task = tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
             let bytes = match encode(&msg) {
                 Ok(b) => b,
@@ -72,11 +94,11 @@ async fn handle_connection(stream: TcpStream, manager: Arc<SessionManager>) -> a
                     continue;
                 }
             };
-            if sink.send(Message::Binary(bytes.into())).await.is_err() {
+            if write_frame(&mut writer, &bytes).await.is_err() {
                 break;
             }
         }
-        let _ = sink.close().await;
+        let _ = writer.shutdown().await;
     });
 
     let mut conn = Connection {
@@ -86,27 +108,14 @@ async fn handle_connection(stream: TcpStream, manager: Arc<SessionManager>) -> a
         attached: HashMap::new(),
     };
 
-    while let Some(frame) = source.next().await {
-        let frame = match frame {
-            Ok(f) => f,
-            // Mobile clients often vanish without a close frame; not an error.
-            Err(WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake))
-            | Err(WsError::ConnectionClosed) => break,
-            Err(e) => return Err(e.into()),
-        };
-        let data = match frame {
-            Message::Binary(b) => b,
-            Message::Close(_) => break,
-            // Ping/Pong frames are answered by tungstenite.
-            Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => continue,
-            Message::Text(_) => {
-                conn.send(error(
-                    ErrorCode::InvalidRequest,
-                    "text frames not supported",
-                ))
-                .await;
-                continue;
-            }
+    let result = loop {
+        let data = match read_frame(&mut reader).await {
+            Ok(Some(d)) => d,
+            Ok(None) => break Ok(()),
+            // A peer that vanishes mid-frame (network loss) is not an error.
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break Ok(()),
+            Err(e) => break Err(e.into()),
         };
         let msg = match decode::<ClientMsg>(&data) {
             Ok(m) => m,
@@ -117,13 +126,13 @@ async fn handle_connection(stream: TcpStream, manager: Arc<SessionManager>) -> a
             }
         };
         if !conn.handle(msg).await {
-            break;
+            break Ok(());
         }
-    }
+    };
 
     drop(conn);
-    let _ = writer.await;
-    Ok(())
+    let _ = writer_task.await;
+    result
 }
 
 struct Connection {
