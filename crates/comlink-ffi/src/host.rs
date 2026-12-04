@@ -196,8 +196,11 @@ impl ComlinkHost {
         let port = u16::try_from(settings.port)
             .ok()
             .filter(|&p| p != 0)
-            .ok_or_else(|| ComlinkError::InvalidSettings {
-                message: format!("port {} is not between 1 and 65535", settings.port),
+            .ok_or_else(|| {
+                ComlinkError::InvalidSettings(format!(
+                    "port {} is not between 1 and 65535",
+                    settings.port
+                ))
             })?;
         let key = parse_private_key(&settings.private_key_openssh)?;
         let ask = move |p: &HostKeyPrompt| {

@@ -111,14 +111,14 @@ fn ssh_settings_are_validated_before_connecting() {
     let connect = |s| ComlinkHost::connect(s, Arc::new(Never), collector().0).err();
     assert!(matches!(
         connect(settings(0, &key.private_key_openssh)),
-        Some(comlink_ffi::ComlinkError::InvalidSettings { .. })
+        Some(comlink_ffi::ComlinkError::InvalidSettings(_))
     ));
     assert!(matches!(
         connect(settings(70000, &key.private_key_openssh)),
-        Some(comlink_ffi::ComlinkError::InvalidSettings { .. })
+        Some(comlink_ffi::ComlinkError::InvalidSettings(_))
     ));
     assert!(matches!(
         connect(settings(22, "garbage")),
-        Some(comlink_ffi::ComlinkError::InvalidKey { .. })
+        Some(comlink_ffi::ComlinkError::InvalidKey(_))
     ));
 }

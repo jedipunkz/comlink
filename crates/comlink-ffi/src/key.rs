@@ -47,9 +47,7 @@ pub(crate) fn parse_private_key(openssh: &str) -> Result<PrivateKey, ComlinkErro
 }
 
 fn invalid(e: impl std::fmt::Display) -> ComlinkError {
-    ComlinkError::InvalidKey {
-        message: e.to_string(),
-    }
+    ComlinkError::InvalidKey(e.to_string())
 }
 
 #[cfg(test)]
@@ -77,7 +75,7 @@ mod tests {
     fn garbage_is_an_invalid_key() {
         assert!(matches!(
             public_key_of("nope".into()),
-            Err(ComlinkError::InvalidKey { .. })
+            Err(ComlinkError::InvalidKey(_))
         ));
     }
 }

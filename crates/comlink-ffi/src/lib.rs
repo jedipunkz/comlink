@@ -26,24 +26,29 @@ pub use key::{GeneratedKey, generate_ed25519_key, public_key_of};
 
 uniffi::setup_scaffolding!();
 
+/// Errors as Kotlin exceptions whose `message` is the text below.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
+#[uniffi(flat_error)]
 pub enum ComlinkError {
-    #[error("invalid key: {message}")]
-    InvalidKey { message: String },
-    #[error("invalid settings: {message}")]
-    InvalidSettings { message: String },
-    /// A request failed. `fatal` is set when the host connection has
-    /// stopped for good (host key, authentication, protocol version).
-    #[error("{message}")]
-    Request { message: String, fatal: bool },
+    #[error("invalid key: {0}")]
+    InvalidKey(String),
+    #[error("invalid settings: {0}")]
+    InvalidSettings(String),
+    /// A request failed; the connection may recover.
+    #[error("{0}")]
+    Request(String),
+    /// The host connection stopped for good (host key, authentication,
+    /// protocol version).
+    #[error("{0}")]
+    Fatal(String),
 }
 
 impl From<comlink_core::Error> for ComlinkError {
     fn from(e: comlink_core::Error) -> Self {
-        let fatal = e.is_fatal();
-        ComlinkError::Request {
-            message: e.to_string(),
-            fatal,
+        if e.is_fatal() {
+            ComlinkError::Fatal(e.to_string())
+        } else {
+            ComlinkError::Request(e.to_string())
         }
     }
 }
