@@ -53,7 +53,15 @@ impl RingBuffer {
             return None;
         }
         let skip = (offset - self.start) as usize;
-        Some(self.buf.range(skip..).copied().collect())
+        let (a, b) = self.buf.as_slices();
+        let mut out = Vec::with_capacity(self.buf.len() - skip);
+        if skip < a.len() {
+            out.extend_from_slice(&a[skip..]);
+            out.extend_from_slice(b);
+        } else {
+            out.extend_from_slice(&b[skip - a.len()..]);
+        }
+        Some(out)
     }
 }
 
@@ -93,5 +101,17 @@ mod tests {
         assert_eq!(r.start(), 8);
         assert_eq!(r.end(), 12);
         assert_eq!(r.read_from(8).unwrap(), b"6789");
+    }
+
+    #[test]
+    fn read_across_wraparound() {
+        let mut r = RingBuffer::new(6);
+        r.push(b"abcd");
+        r.push(b"efgh"); // internal storage wraps
+        assert_eq!(r.start(), 2);
+        for off in 2..=8u64 {
+            let want = &b"abcdefgh"[off as usize..];
+            assert_eq!(r.read_from(off).unwrap(), want, "offset {off}");
+        }
     }
 }
