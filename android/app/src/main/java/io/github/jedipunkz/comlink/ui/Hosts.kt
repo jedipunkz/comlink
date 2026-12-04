@@ -1,0 +1,154 @@
+package io.github.jedipunkz.comlink.ui
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import io.github.jedipunkz.comlink.ComlinkApp
+import io.github.jedipunkz.comlink.data.DEFAULT_AGENT_COMMAND
+import io.github.jedipunkz.comlink.data.DEFAULT_PORT
+import io.github.jedipunkz.comlink.data.Host
+import java.util.UUID
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun HostListScreen(
+    app: ComlinkApp,
+    onOpen: (String) -> Unit,
+    onEdit: (String?) -> Unit,
+    onDeviceKey: () -> Unit,
+) {
+    val hosts by app.hosts.hosts.collectAsState()
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Hosts") },
+                actions = {
+                    IconButton(onClick = onDeviceKey) { Icon(Icons.Filled.Lock, "Device key") }
+                },
+            )
+        },
+        floatingActionButton = {
+            FloatingActionButton(onClick = { onEdit(null) }) { Icon(Icons.Filled.Add, "Add host") }
+        },
+    ) { padding ->
+        if (hosts.isEmpty()) {
+            Column(Modifier.padding(padding).padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("No hosts yet.")
+                Text("1. Install comlink-agent on the server.")
+                Text("2. Add this device's public key (lock icon) to ~/.ssh/authorized_keys there.")
+                Text("3. Add the host with the + button.")
+            }
+        }
+        LazyColumn(Modifier.padding(padding).fillMaxSize()) {
+            items(hosts, key = { it.id }) { host ->
+                ListItem(
+                    headlineContent = { Text(host.title) },
+                    supportingContent = { Text("${host.user}@${host.hostname}:${host.port}") },
+                    trailingContent = {
+                        IconButton(onClick = { onEdit(host.id) }) { Icon(Icons.Filled.Edit, "Edit") }
+                    },
+                    modifier = Modifier.clickable { onOpen(host.id) },
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun HostEditScreen(app: ComlinkApp, hostId: String?, onDone: () -> Unit) {
+    val existing = remember(hostId) { hostId?.let { app.hosts.get(it) } }
+    var label by remember { mutableStateOf(existing?.label.orEmpty()) }
+    var hostname by remember { mutableStateOf(existing?.hostname.orEmpty()) }
+    var port by remember { mutableStateOf((existing?.port ?: DEFAULT_PORT).toString()) }
+    var user by remember { mutableStateOf(existing?.user.orEmpty()) }
+    var agent by remember { mutableStateOf(existing?.agentCommand ?: DEFAULT_AGENT_COMMAND) }
+    val portNumber = port.toIntOrNull()?.takeIf { it in 1..65535 }
+    val valid = hostname.isNotBlank() && user.isNotBlank() && portNumber != null && agent.isNotBlank()
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text(if (existing == null) "Add host" else "Edit host") },
+                navigationIcon = {
+                    IconButton(onClick = onDone) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+                },
+            )
+        },
+    ) { padding ->
+        Column(
+            Modifier.padding(padding).padding(16.dp).fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedTextField(label, { label = it }, label = { Text("Name (optional)") }, singleLine = true,
+                modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(hostname, { hostname = it.trim() }, label = { Text("Hostname") }, singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri), modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(port, { port = it.filter(Char::isDigit).take(5) }, label = { Text("SSH port") },
+                singleLine = true, isError = portNumber == null,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(user, { user = it.trim() }, label = { Text("User") }, singleLine = true,
+                modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(agent, { agent = it }, label = { Text("Agent command") }, singleLine = true,
+                modifier = Modifier.fillMaxWidth())
+            Button(
+                enabled = valid,
+                onClick = {
+                    val host = Host(
+                        id = existing?.id ?: UUID.randomUUID().toString(),
+                        label = label.trim(),
+                        hostname = hostname,
+                        port = portNumber ?: DEFAULT_PORT,
+                        user = user,
+                        agentCommand = agent.trim(),
+                    )
+                    app.connections.close(host.id)
+                    app.hosts.save(host)
+                    onDone()
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Save") }
+            if (existing != null) {
+                OutlinedButton(
+                    onClick = {
+                        app.connections.close(existing.id)
+                        app.hosts.delete(existing.id)
+                        onDone()
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Delete host") }
+            }
+        }
+    }
+}
