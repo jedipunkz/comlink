@@ -164,7 +164,7 @@ SessionStream┘                 ├─ requests: id → waiting caller
 
 ### 4.4 Android App
 
-- Jetpack Compose UI; terminal grid drawn on a `Canvas` with a monospace font.
+- Jetpack Compose UI. The terminal grid is a custom `View` (hosted with `AndroidView`) drawn on a `Canvas` with a monospace font, because Compose has no public API for a custom `InputConnection`.
 - Talks to `comlink-core` through `comlink-ffi` (UniFFI, Kotlin bindings): `ComlinkHost` (one connection per host, suspend functions for requests) and `ComlinkSession` (input, resize, scrollback view). The session reports `ScreenChanged` once; the UI then pulls the changed rows with `take_frame()` as runs of equally styled cells, so a burst of output costs one callback and one redraw per frame.
 - Custom `InputConnection` for the soft keyboard; extra key row (Esc, Ctrl, Alt, Tab, arrows, `|`, `~`, `/`).
 - Hardware keyboard support.
@@ -585,7 +585,9 @@ App-side per-host settings: hostname, SSH port, username, key, agent command, cl
 | M2 | Done | `comlink-cli` attaches with auto-reconnect; detach with `Ctrl-]`. |
 | M3 | Done | SSH via `russh` (ring backend, chosen over aws-lc-rs for simpler Android cross-compilation). Daemon on a Unix socket with `SO_PEERCRED` check; `bridge` auto-starts it. WebSocket/TCP removed. |
 | Refactor | Done | Agent sessions as actors over a PTY backend (§4.2); protocol v2 (§6.3); host-level multiplexed client (§4.3). |
-| M4–M8 | Not started | |
+| M4, M5 | Not started | |
+| M6 | In progress | `comlink-ffi` (UniFFI) and the app in `android/`: hosts, device key in Android Keystore, known-hosts prompt, sessions, terminal view with IME, extra keys and paste. No OSC 52 (needs M5); no foreground service (M7). Not yet tested on a device. |
+| M7, M8 | Not started | |
 
 Deviations from the sections above:
 
