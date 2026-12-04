@@ -4,10 +4,10 @@ mod endpoint;
 
 use std::io::{Read, Write};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use comlink_core::session::{self, SessionConfig, SessionEvent};
-use comlink_core::{Connection, Endpoint};
+use comlink_core::session::SessionEvent;
+use comlink_core::{HostClient, HostConfig, HostEvent, TerminalMode};
 use crossterm::terminal;
 use endpoint::EndpointArgs;
 
@@ -49,14 +49,26 @@ enum Cmd {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    // Unknown host keys are confirmed interactively here, before any raw-mode
-    // attach; reconnects later reject unknown keys.
+    // One connection for the whole command. Unknown host keys are confirmed
+    // interactively on the first connect, before any raw-mode attach.
     let endpoint = args.endpoint.build(true)?;
+    let target = format!("{endpoint:?}");
+    let (host, mut host_events) = HostClient::spawn(HostConfig {
+        endpoint,
+        client_name: CLIENT_NAME.into(),
+    });
+    match host_events.recv().await {
+        Some(HostEvent::Connected(_)) => {}
+        Some(HostEvent::Disconnected { reason, .. }) => bail!("connect to {target}: {reason}"),
+        Some(HostEvent::Fatal(msg)) => bail!("connect to {target}: {msg}"),
+        None => bail!("connect to {target}: host task ended"),
+    }
+    // Later connection events are reported per session.
+    drop(host_events);
+
     match args.cmd {
         Cmd::List => {
-            let mut c = connect(&endpoint).await?;
-            let sessions = c.list_sessions().await?;
-            c.close().await;
+            let sessions = host.list_sessions().await?;
             println!(
                 "{:<6} {:<16} {:>9} {:>8}  STATUS",
                 "ID", "NAME", "SIZE", "CLIENTS"
@@ -85,26 +97,23 @@ async fn main() -> Result<()> {
             command,
         } => {
             let (cols, rows) = term_size();
-            let mut c = connect(&endpoint).await?;
             let command = (!command.is_empty()).then_some(command);
-            let s = c.create_session(name, cols, rows, command).await?;
-            c.close().await;
+            let s = host.create_session(name, cols, rows, command).await?;
             if detached {
                 println!("{}", s.id);
             } else {
-                attach(&args.endpoint, s.id).await?;
+                attach(&host, s.id).await?;
             }
         }
         Cmd::Attach { session_id } => {
-            // Fail fast (and confirm the host key) before entering raw mode.
-            connect(&endpoint).await?.close().await;
-            attach(&args.endpoint, session_id).await?
+            // Fail before entering raw mode if there is no such session.
+            let sessions = host.list_sessions().await?;
+            if !sessions.iter().any(|s| s.id == session_id) {
+                bail!("no session {session_id}");
+            }
+            attach(&host, session_id).await?
         }
-        Cmd::Kill { session_id } => {
-            let mut c = connect(&endpoint).await?;
-            c.kill_session(&session_id).await?;
-            c.close().await;
-        }
+        Cmd::Kill { session_id } => host.kill_session(&session_id).await?,
     }
     Ok(())
 }
@@ -115,12 +124,6 @@ fn term_size() -> (u16, u16) {
         Ok((c, r)) if c > 0 && r > 0 => (c, r),
         _ => (80, 24),
     }
-}
-
-async fn connect(endpoint: &Endpoint) -> Result<Connection> {
-    Connection::connect(endpoint, CLIENT_NAME)
-        .await
-        .with_context(|| format!("connect to {endpoint:?}"))
 }
 
 /// Restores the local terminal on drop.
@@ -147,15 +150,10 @@ fn set_title(out: &mut impl Write, title: &str) {
     let _ = write!(out, "\x1b]0;{title}\x07");
 }
 
-async fn attach(endpoint_args: &EndpointArgs, session_id: String) -> Result<()> {
+async fn attach(host: &HostClient, session_id: String) -> Result<()> {
     let (cols, rows) = term_size();
-    let (handle, mut events) = session::spawn(SessionConfig {
-        endpoint: endpoint_args.build(false)?,
-        client_name: CLIENT_NAME.into(),
-        session_id: session_id.clone(),
-        cols,
-        rows,
-    });
+    // The local terminal renders; no client-side emulation needed.
+    let (handle, mut events) = host.attach(session_id.clone(), cols, rows, TerminalMode::Raw);
 
     let guard = RawGuard::enable()?;
 
