@@ -141,12 +141,22 @@ SessionManager ── id → SessionHandle ──(messages)──▶ session act
 Platform-independent Rust library:
 
 - SSH client (`russh`): host key verification, public-key auth, exec channel to `comlink-agent bridge` (§6).
-- Connection state machine (connecting → ssh-handshake → attached → disconnected → reconnecting).
+- **One connection per host** (`HostClient`): all sessions, requests and (later) activity events of a host share one SSH connection, one keepalive and one reconnect loop. A phone with four open sessions does one handshake per network change, not four.
+- Connection state machine (connecting → attached → disconnected → reconnecting), host-level. On reconnect every attached session is re-attached from its last offset.
 - Exponential backoff reconnect with jitter; immediate retry on network-change events from Android.
-- Client-side terminal model (same VT crate as the agent) that produces a render grid for the UI.
-- Tracks the last received output offset for resume.
-- Input queue: keystrokes typed while disconnected are buffered (bounded) and sent after resume.
+- Requests issued while offline wait for the connection; requests in flight when it drops fail (they may not be idempotent).
+- Each attached session is a `SessionStream` with its own event stream, resume offset (`OffsetTracker`) and offline input buffer (4 KiB).
+- Terminal mode per stream: `Emulated` keeps a client-side terminal model (`TerminalState`) for apps that render cells; `Raw` passes bytes through (the CLI, where the local terminal renders).
+- `TerminalState::take_damage()` reports the rows changed since the last call, so the UI redraws only those rows and no lock is held across FFI calls.
 - Activity subscription for all sessions on a host (§8).
+
+```
+HostClient ──┐                     host task
+SessionStream┼──(commands)──▶  ├─ connect / reconnect, Ping every 15 s
+SessionStream┘                 ├─ requests: id → waiting caller
+                               ├─ streams: ch → offset, terminal model, input buffer
+                               └─ reader / writer tasks on one connection
+```
 
 ### 4.4 Android App
 
@@ -566,6 +576,7 @@ App-side per-host settings: hostname, SSH port, username, key, agent command, cl
 | M1 | Done | |
 | M2 | Done | `comlink-cli` attaches with auto-reconnect; detach with `Ctrl-]`. |
 | M3 | Done | SSH via `russh` (ring backend, chosen over aws-lc-rs for simpler Android cross-compilation). Daemon on a Unix socket with `SO_PEERCRED` check; `bridge` auto-starts it. WebSocket/TCP removed. |
+| Refactor | Done | Agent sessions as actors over a PTY backend (§4.2); protocol v2 (§6.3); host-level multiplexed client (§4.3). |
 | M4–M8 | Not started | |
 
 Deviations from the sections above:
