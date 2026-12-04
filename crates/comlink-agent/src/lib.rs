@@ -2,10 +2,12 @@
 
 pub mod bridge;
 pub mod daemon;
+pub mod resume;
 pub mod ring;
 pub mod runtime;
 pub mod server;
 pub mod session;
+pub mod state;
 pub mod term;
 
 pub use runtime::RuntimeDir;

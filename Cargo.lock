@@ -501,6 +501,8 @@ dependencies = [
  "comlink-proto",
  "nix 0.32.0",
  "portable-pty",
+ "postcard",
+ "serde",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

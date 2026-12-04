@@ -1,25 +1,38 @@
-//! Where a session's bytes come from (DESIGN.md §5.6).
+//! Where a pane's bytes come from.
 //!
-//! The session actor talks to a [`PtyBackend`] for control (resize, signals)
+//! The pane actor talks to a [`PtyBackend`] for control (resize, signals)
 //! and receives output and exit as [`PtyEvent`]s on a channel. Input goes
 //! through an [`InputSender`] that never blocks. [`LocalPty`] runs the
-//! program on a PTY owned by this process; a holder-process backend (M4)
-//! implements the same interface.
+//! program on a PTY owned by this process.
 
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anyhow::Context;
 use bytes::Bytes;
 use nix::sys::signal::{Signal, killpg};
-use nix::unistd::{Pid, getpgrp};
+use nix::unistd::{Pid, getpgrp, getsid};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use tokio::sync::mpsc;
 
-use super::SpawnRequest;
+/// What to run in a new pane.
+#[derive(Debug, Clone)]
+pub struct SpawnSpec {
+    pub session_id: String,
+    pub pane_id: String,
+    pub cols: u16,
+    pub rows: u16,
+    /// Program and arguments; `None` runs the shell.
+    pub command: Option<Vec<String>>,
+    pub env: Vec<(String, String)>,
+    /// Working directory; `None` (or one that does not exist): `$HOME`.
+    pub cwd: Option<PathBuf>,
+    /// `$COMLINK_PANE_TOKEN` (DESIGN.md §5.7).
+    pub token: String,
+}
 
 const READ_CHUNK: usize = 8192;
 /// Output events queued between the reader thread and the actor. When full,
@@ -53,8 +66,43 @@ pub enum PtyEvent {
 /// Control interface of a running program.
 pub trait PtyBackend: Send + 'static {
     fn resize(&mut self, cols: u16, rows: u16) -> std::io::Result<()>;
-    /// Send `sig` to every process group of the session.
+    /// Send `sig` to every process group of the pane.
     fn signal(&mut self, sig: Signal);
+}
+
+/// Stands in for the PTY of a pane restored as exited: there is nothing to
+/// resize or signal.
+pub struct NoPty;
+
+impl PtyBackend for NoPty {
+    fn resize(&mut self, _: u16, _: u16) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn signal(&mut self, _: Signal) {}
+}
+
+/// Working directory of process `pid`, where the platform tells
+/// (DESIGN.md §5.6.2).
+pub fn process_cwd(pid: i32) -> Option<PathBuf> {
+    // ponytail: Linux only; macOS needs proc_pidinfo(PROC_PIDVNODEPATHINFO).
+    if cfg!(target_os = "linux") {
+        std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+    } else {
+        None
+    }
+}
+
+/// Whether `pid` is alive and in the session led by `leader` (a process of
+/// that pane).
+pub fn in_session(pid: i32, leader: i32) -> bool {
+    getsid(Some(Pid::from_raw(pid))).is_ok_and(|sid| sid.as_raw() == leader)
+}
+
+/// 128 random bits, hex encoded.
+pub fn random_token() -> std::io::Result<String> {
+    let mut buf = [0u8; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -167,6 +215,12 @@ pub struct LocalPty {
     pid: Option<i32>,
 }
 
+impl LocalPty {
+    pub fn pid(&self) -> Option<i32> {
+        self.pid
+    }
+}
+
 /// Everything [`LocalPty::spawn`] produces.
 pub struct Spawned {
     pub pty: LocalPty,
@@ -177,12 +231,8 @@ pub struct Spawned {
 impl LocalPty {
     /// Start `req` (or `shell`) on a new PTY. Blocking: call it outside the
     /// async runtime's worker threads (`spawn_blocking`).
-    pub fn spawn(
-        session_id: &str,
-        req: &SpawnRequest,
-        shell: &Path,
-        input_budget: usize,
-    ) -> anyhow::Result<Spawned> {
+    pub fn spawn(req: &SpawnSpec, shell: &Path, input_budget: usize) -> anyhow::Result<Spawned> {
+        let name = &req.pane_id;
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: req.rows.max(1),
@@ -201,14 +251,21 @@ impl LocalPty {
             Some([]) => anyhow::bail!("empty command"),
             None => CommandBuilder::new(shell),
         };
-        if let Some(home) = std::env::var_os("HOME") {
-            cmd.cwd(home);
+        match req.cwd.as_ref().filter(|d| d.is_dir()) {
+            Some(dir) => cmd.cwd(dir),
+            None => {
+                if let Some(home) = std::env::var_os("HOME") {
+                    cmd.cwd(home);
+                }
+            }
         }
         for k in CONNECTION_ENV {
             cmd.env_remove(k);
         }
         cmd.env("TERM", "xterm-256color");
-        cmd.env("COMLINK_SESSION", session_id);
+        cmd.env("COMLINK_SESSION", &req.session_id);
+        cmd.env("COMLINK_PANE", &req.pane_id);
+        cmd.env("COMLINK_PANE_TOKEN", &req.token);
         for (k, v) in &req.env {
             cmd.env(k, v);
         }
@@ -224,7 +281,7 @@ impl LocalPty {
         // Writer: blocking writes; exits when the input sender is dropped or
         // the PTY is gone.
         std::thread::Builder::new()
-            .name(format!("pty-w-{session_id}"))
+            .name(format!("pty-w-{name}"))
             .spawn(move || {
                 while let Some(bytes) = input_rx.blocking_recv() {
                     let ok = writer.write_all(&bytes).and_then(|_| writer.flush());
@@ -239,7 +296,7 @@ impl LocalPty {
         // Reader: until EOF, attached or not.
         let tx = ev_tx.clone();
         std::thread::Builder::new()
-            .name(format!("pty-r-{session_id}"))
+            .name(format!("pty-r-{name}"))
             .spawn(move || {
                 let mut buf = vec![0u8; READ_CHUNK];
                 loop {
@@ -261,7 +318,7 @@ impl LocalPty {
 
         // Waiter: reaps the main process.
         std::thread::Builder::new()
-            .name(format!("pty-x-{session_id}"))
+            .name(format!("pty-x-{name}"))
             .spawn(move || {
                 let code = child.wait().ok().map(|st| st.exit_code());
                 let _ = ev_tx.blocking_send(PtyEvent::ChildExited(code));
@@ -388,6 +445,22 @@ mod tests {
         tx.send(Bytes::from_static(b"abc")).unwrap();
         drop(rx);
         assert_eq!(tx.send(Bytes::from_static(b"x")), Err(InputError::Closed));
+    }
+
+    #[test]
+    fn tokens_are_random_hex() {
+        let a = random_token().unwrap();
+        assert_eq!(a.len(), 32);
+        assert!(a.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(a, random_token().unwrap());
+    }
+
+    #[test]
+    fn own_process_is_in_its_own_session_only() {
+        let me = std::process::id() as i32;
+        let sid = getsid(None).unwrap().as_raw();
+        assert!(in_session(me, sid));
+        assert!(!in_session(me, sid + 1));
     }
 
     #[test]

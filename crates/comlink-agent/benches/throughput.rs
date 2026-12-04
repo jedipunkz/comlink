@@ -30,7 +30,7 @@ async fn main() {
         shell: "/bin/sh".into(),
         scrollback_bytes: 4 << 20,
         snapshot_scrollback_lines: 10_000,
-        max_sessions: 4,
+        max_panes: 4,
     }));
     let listener = tokio::net::UnixListener::bind(&sock).unwrap();
     tokio::spawn(serve(listener, manager));

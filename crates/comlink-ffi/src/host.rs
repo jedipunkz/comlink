@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use comlink_core::proto::{ResumeMode, SessionInfo};
+use comlink_core::proto::{ResumeMode, SessionInfo, SplitDirection};
 use comlink_core::session::SessionEvent;
 use comlink_core::ssh::{HostKeyPrompt, KnownHostsFile, SshAuth, SshConfig, UnknownHostPolicy};
 use comlink_core::{
@@ -79,6 +79,34 @@ pub struct SessionSummary {
     /// Unix time in seconds.
     pub created_at: u64,
     pub last_active: u64,
+    /// Size of the active pane.
+    pub cols: u32,
+    pub rows: u32,
+    /// Clients attached to any pane.
+    pub attached_clients: u32,
+    /// All panes have exited.
+    pub exited: bool,
+    pub exit_code: Option<u32>,
+    pub windows: Vec<WindowSummary>,
+    pub active_window: String,
+    /// The pane a plain attach gets.
+    pub active_pane: Option<String>,
+}
+
+/// A window and its panes. Splits are not described: a phone shows one
+/// pane at a time (DESIGN.md §4.4).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct WindowSummary {
+    pub id: String,
+    pub name: Option<String>,
+    /// In layout order (left to right, top to bottom).
+    pub panes: Vec<PaneSummary>,
+    pub active_pane: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PaneSummary {
+    pub id: String,
     pub cols: u32,
     pub rows: u32,
     pub attached_clients: u32,
@@ -88,7 +116,31 @@ pub struct SessionSummary {
 
 impl From<SessionInfo> for SessionSummary {
     fn from(s: SessionInfo) -> Self {
+        let windows = s
+            .windows
+            .iter()
+            .map(|w| WindowSummary {
+                id: w.id.clone(),
+                name: w.name.clone(),
+                panes: w
+                    .layout
+                    .panes()
+                    .into_iter()
+                    .filter_map(|id| s.pane(id))
+                    .map(|p| PaneSummary {
+                        id: p.id.clone(),
+                        cols: p.cols.into(),
+                        rows: p.rows.into(),
+                        attached_clients: p.attached_clients,
+                        exited: p.exited.is_some(),
+                        exit_code: p.exited.as_ref().and_then(|e| e.exit_code),
+                    })
+                    .collect(),
+                active_pane: w.active_pane.clone(),
+            })
+            .collect();
         SessionSummary {
+            active_pane: s.active_pane().cloned(),
             id: s.id,
             name: s.name,
             created_at: s.created_at,
@@ -98,8 +150,17 @@ impl From<SessionInfo> for SessionSummary {
             attached_clients: s.attached_clients,
             exited: s.exited.is_some(),
             exit_code: s.exited.and_then(|e| e.exit_code),
+            windows,
+            active_window: s.active_window,
         }
     }
+}
+
+/// Result of creating a window or splitting a pane.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PaneCreated {
+    pub session: SessionSummary,
+    pub pane_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
@@ -256,10 +317,78 @@ impl ComlinkHost {
         Ok(())
     }
 
-    /// Attach to a session and keep it attached across reconnects.
+    /// Add a window running the user's shell to a session. It becomes the
+    /// active window.
+    pub async fn create_window(
+        &self,
+        session_id: String,
+        name: Option<String>,
+        cols: u32,
+        rows: u32,
+    ) -> Result<PaneCreated, ComlinkError> {
+        let (cols, rows) = (dim(cols), dim(rows));
+        let client = self.client.clone();
+        let (session, pane_id) = on_runtime(async move {
+            client
+                .create_window(&session_id, name, cols, rows, None)
+                .await
+        })
+        .await?;
+        Ok(PaneCreated {
+            session: session.into(),
+            pane_id,
+        })
+    }
+
+    /// Split a pane: the new pane (the user's shell) goes right of it, or
+    /// below it if `down`. It becomes the active pane.
+    pub async fn split_pane(
+        &self,
+        pane_id: String,
+        down: bool,
+        cols: u32,
+        rows: u32,
+    ) -> Result<PaneCreated, ComlinkError> {
+        let (cols, rows) = (dim(cols), dim(rows));
+        let direction = if down {
+            SplitDirection::Down
+        } else {
+            SplitDirection::Right
+        };
+        let client = self.client.clone();
+        let (session, pane_id) = on_runtime(async move {
+            client
+                .split_pane(&pane_id, direction, cols, rows, None)
+                .await
+        })
+        .await?;
+        Ok(PaneCreated {
+            session: session.into(),
+            pane_id,
+        })
+    }
+
+    /// Make a pane and its window the active ones of their session.
+    pub async fn select_pane(&self, pane_id: String) -> Result<(), ComlinkError> {
+        let client = self.client.clone();
+        on_runtime(async move { client.select_pane(&pane_id).await }).await?;
+        Ok(())
+    }
+
+    /// Terminate a pane's processes and remove it. Returns once it has
+    /// exited.
+    pub async fn kill_pane(&self, pane_id: String) -> Result<(), ComlinkError> {
+        let client = self.client.clone();
+        on_runtime(async move { client.kill_pane(&pane_id).await }).await?;
+        Ok(())
+    }
+
+    /// Attach to a pane of a session (`None`: its active pane) and keep it
+    /// attached across reconnects.
     pub fn attach(
         &self,
         session_id: String,
+        pane_id: Option<String>,
         cols: u32,
         rows: u32,
         listener: Arc<dyn SessionListener>,
@@ -268,7 +397,7 @@ impl ComlinkHost {
         let _rt = RUNTIME.enter();
         let (stream, mut events) =
             self.client
-                .attach(session_id, cols, rows, TerminalMode::Emulated);
+                .attach_pane(session_id, pane_id, cols, rows, TerminalMode::Emulated);
         let terminal = stream.terminal().expect("emulated streams have a terminal");
         let dirty = Arc::new(AtomicBool::new(false));
         let pump = RUNTIME.spawn({
@@ -316,7 +445,7 @@ impl ComlinkHost {
     }
 }
 
-/// One attached session. Closing it detaches; the session keeps running.
+/// One attached pane. Closing it detaches; the pane keeps running.
 #[derive(uniffi::Object)]
 pub struct ComlinkSession {
     stream: SessionStream,
