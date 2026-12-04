@@ -17,6 +17,17 @@ use tokio::net::UnixStream;
 use crate::runtime::RuntimeDir;
 
 const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Environment passed to an auto-started daemon (and so to its sessions).
+/// Everything else, in particular the SSH connection's `SSH_AUTH_SOCK`,
+/// stays with the bridge (#6).
+fn keep_env(name: &str) -> bool {
+    matches!(
+        name,
+        "HOME" | "USER" | "LOGNAME" | "SHELL" | "PATH" | "LANG" | "TZ" | "TMPDIR" | "RUST_LOG"
+    ) || name.starts_with("LC_")
+        || (name.starts_with("XDG_") && !name.starts_with("XDG_SESSION_"))
+}
 /// After the client side closes, wait this long for the daemon side to drain.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -84,6 +95,13 @@ fn spawn_daemon(rt: &RuntimeDir) -> anyhow::Result<()> {
         .open(&log_path)
         .with_context(|| format!("open {}", log_path.display()))?;
     let mut cmd = Command::new(exe);
+    cmd.env_clear()
+        .envs(std::env::vars_os().filter(|(k, _)| k.to_str().is_some_and(keep_env)));
+    if let Some(home) = std::env::var_os("HOME") {
+        cmd.current_dir(home);
+    } else {
+        cmd.current_dir("/");
+    }
     cmd.arg("daemon")
         .arg("--runtime-dir")
         .arg(rt.root())
@@ -100,4 +118,33 @@ fn spawn_daemon(rt: &RuntimeDir) -> anyhow::Result<()> {
     let child = cmd.spawn().context("spawn daemon")?;
     tracing::debug!(pid = child.id(), "daemon started");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::keep_env;
+
+    #[test]
+    fn daemon_environment_allowlist() {
+        for k in [
+            "HOME",
+            "PATH",
+            "LANG",
+            "LC_ALL",
+            "XDG_CONFIG_HOME",
+            "XDG_RUNTIME_DIR",
+        ] {
+            assert!(keep_env(k), "{k}");
+        }
+        for k in [
+            "SSH_AUTH_SOCK",
+            "SSH_CONNECTION",
+            "DISPLAY",
+            "XDG_SESSION_ID",
+            "LD_PRELOAD",
+            "AWS_SECRET_ACCESS_KEY",
+        ] {
+            assert!(!keep_env(k), "{k}");
+        }
+    }
 }

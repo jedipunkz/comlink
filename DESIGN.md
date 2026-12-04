@@ -362,6 +362,7 @@ The client uses russh's defaults with these restrictions:
 - Runs as the invoking user; never requires root.
 - No network listener. Only Unix sockets in a `0700` directory; every socket accept checks `SO_PEERCRED` UID equals the agent's UID.
 - Config and metadata files created with mode `0600`.
+- Environment: a daemon started by `bridge` receives only an allowlist of the bridge's environment (`HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH`, `LANG`, `LC_*`, `TZ`, `TMPDIR`, `XDG_*` except `XDG_SESSION_*`, `RUST_LOG`) and runs in `$HOME`. Sessions never inherit `SSH_AUTH_SOCK`, `SSH_CONNECTION`, `SSH_CLIENT`, `SSH_TTY`, `SSH_ORIGINAL_COMMAND` or `DISPLAY`, even from a daemon started by hand. Otherwise every session could use the agent forwarded by whichever SSH connection started the daemon.
 - No secrets in logs. Terminal output is never logged.
 - OSC 52 clipboard reads (`?` queries) are always refused (§9).
 

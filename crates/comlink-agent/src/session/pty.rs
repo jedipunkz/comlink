@@ -27,6 +27,20 @@ const READ_CHUNK: usize = 8192;
 /// terminal.
 const EVENT_QUEUE: usize = 64;
 
+/// Variables tied to the SSH connection that started the daemon. In sessions
+/// created later, from other connections, they are wrong at best; the agent
+/// socket would let every session use the keys forwarded by whichever
+/// connection happened to start the daemon (#6). A client can still pass
+/// such a variable explicitly in `CreateSession.env`.
+pub const CONNECTION_ENV: &[&str] = &[
+    "SSH_AUTH_SOCK",
+    "SSH_CONNECTION",
+    "SSH_CLIENT",
+    "SSH_TTY",
+    "SSH_ORIGINAL_COMMAND",
+    "DISPLAY",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PtyEvent {
     Output(Bytes),
@@ -189,6 +203,9 @@ impl LocalPty {
         };
         if let Some(home) = std::env::var_os("HOME") {
             cmd.cwd(home);
+        }
+        for k in CONNECTION_ENV {
+            cmd.env_remove(k);
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COMLINK_SESSION", session_id);
