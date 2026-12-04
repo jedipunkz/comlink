@@ -36,10 +36,12 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,6 +56,7 @@ import io.github.jedipunkz.comlink.data.Host
 import io.github.jedipunkz.comlink.data.NO_KEY
 import io.github.jedipunkz.comlink.data.Sealer
 import java.util.UUID
+import kotlinx.coroutines.flow.StateFlow
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -106,15 +109,25 @@ fun HostListScreen(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun HostEditScreen(app: ComlinkApp, hostId: String?, onDone: () -> Unit) {
+fun HostEditScreen(
+    app: ComlinkApp,
+    hostId: String?,
+    onDone: () -> Unit,
+    onAddKey: () -> Unit,
+    addedKeyId: StateFlow<String?>,
+) {
     val existing = remember(hostId) { hostId?.let { app.hosts.get(it) } }
-    var label by remember { mutableStateOf(existing?.label.orEmpty()) }
-    var hostname by remember { mutableStateOf(existing?.hostname.orEmpty()) }
-    var port by remember { mutableStateOf((existing?.port ?: DEFAULT_PORT).toString()) }
-    var user by remember { mutableStateOf(existing?.user.orEmpty()) }
-    var agent by remember { mutableStateOf(existing?.agentCommand ?: DEFAULT_AGENT_COMMAND) }
+    // Saveable: the form outlives a trip to the key screen.
+    var label by rememberSaveable { mutableStateOf(existing?.label.orEmpty()) }
+    var hostname by rememberSaveable { mutableStateOf(existing?.hostname.orEmpty()) }
+    var port by rememberSaveable { mutableStateOf((existing?.port ?: DEFAULT_PORT).toString()) }
+    var user by rememberSaveable { mutableStateOf(existing?.user.orEmpty()) }
+    var agent by rememberSaveable { mutableStateOf(existing?.agentCommand ?: DEFAULT_AGENT_COMMAND) }
     val imported by app.keys.keys.collectAsState()
-    var keyId by remember { mutableStateOf(existing?.keyId ?: DEVICE_KEY) }
+    var keyId by rememberSaveable { mutableStateOf(existing?.keyId ?: DEVICE_KEY) }
+    // A key just imported from here is the one to use.
+    val added by addedKeyId.collectAsState()
+    LaunchedEffect(added) { added?.let { keyId = it } }
     // Empty: keep the saved password (if any).
     var password by remember { mutableStateOf("") }
     var savedPassword by remember { mutableStateOf(existing?.sealedPassword) }
@@ -160,6 +173,7 @@ fun HostEditScreen(app: ComlinkApp, hostId: String?, onDone: () -> Unit) {
                     Text(name)
                 }
             }
+            OutlinedButton(onClick = onAddKey, modifier = Modifier.fillMaxWidth()) { Text("Add a private key") }
             OutlinedTextField(
                 password, { password = it },
                 label = { Text(if (savedPassword != null) "New password (empty: keep saved)" else "Password (optional)") },
