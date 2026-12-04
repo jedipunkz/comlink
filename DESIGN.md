@@ -254,10 +254,10 @@ Considered: passing PTY master fds to a new daemon over `SCM_RIGHTS` during a gr
 
 At startup, after taking `daemon.lock` and before accepting clients:
 
-1. Read `layout`. A missing file means nothing to restore. A file with an unknown format version, or one that cannot be decoded, is logged and ignored (not deleted); the daemon starts empty.
+1. Read `layout`. A missing file means nothing to restore. A file with an unknown format version, or one that cannot be decoded, is logged and renamed to `layout.unreadable` (kept, not overwritten); the daemon starts empty.
 2. For each pane, read its file and rebuild the pane: replay the saved snapshot into the terminal model (not into the ring buffer), so the screen and scrollback are as they were.
 3. Panes that had exited are restored as exited, with their screen and exit code. No process is started.
-4. For the other panes, write a separator line (`-- restored <time> --`, dim) and start the program:
+4. For the other panes, write a separator line (`-- restored --`, dim) and start the program:
    - the resume command, if one was registered and still valid when the state was saved (§5.7): run with `$SHELL -c`, followed by `exec $SHELL` so the pane drops to a shell when the program ends, in the registering process's working directory;
    - otherwise the user's shell in the saved working directory.
    A pane whose file is missing or unreadable gets a shell in `$HOME` and an empty screen. A pane whose program cannot be started is restored as exited.
@@ -575,7 +575,7 @@ App-side per-host settings: hostname, SSH port, username, key, agent command, cl
 | Daemon stopped (`SIGTERM`) | State saved; processes end. The next start restores sessions and restarts programs; clients reconnect and resume with a snapshot. |
 | Daemon crashes / `SIGKILL` | As above, from the last periodic save (at most 10 s of output lost). |
 | OS reboot | As a daemon stop; sessions are restored when the daemon is started again (first client connection, or the systemd unit). |
-| Saved state unreadable or of an unknown format | Logged and ignored; the daemon starts empty and leaves the files. |
+| Saved state unreadable or of an unknown format | Logged; the layout file is renamed to `layout.unreadable` and the daemon starts empty. |
 | `comlink-agent` not installed / not in `PATH` on the server | Exec fails; the app shows the error and the agent-command setting. |
 | SSH host key changed | Connection refused with a warning (§7.1). |
 | Key not in `authorized_keys` | Auth fails; the app shows the public key to install. |
