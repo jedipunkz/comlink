@@ -193,7 +193,7 @@ Because the server keeps its own terminal model, a snapshot is always available,
 ### 5.3 Acknowledgement and flow control
 
 - The client sends `Ack { offset }` periodically (every 64 KiB). Reserved for metrics; not used for flow control.
-- Each attached client reads live output from a bounded queue (256 chunks). A client too slow to keep up overflows the queue and is marked stale; once its queue has drained, the agent resyncs it with a replay if it is at most 1 MiB behind, otherwise with a snapshot. This keeps `cat hugefile` from overwhelming a slow mobile link.
+- Each attached client reads live output from a bounded queue (256 chunks). A client too slow to keep up overflows the queue and is marked stale; once its queue has drained, the agent resyncs it with a replay if it is at most 1 MiB behind, otherwise with a snapshot. This keeps `cat hugefile` from overwhelming a slow mobile link. Chunks already queued for a client are merged into one `Output` of up to 64 KiB before sending; nothing waits for more output. Snapshots are built with `block_in_place`, so the daemon's other tasks move to another worker thread meanwhile.
 - The PTY is never blocked by slow clients: the shell keeps running at full speed.
 
 ### 5.4 Multiple attached clients
@@ -275,7 +275,7 @@ Cost: each reconnect needs an SSH handshake (TCP + key exchange + auth: about 3â
 
 ### 6.3 Framing
 
-Messages are encoded with `postcard`. On the byte stream each message is prefixed with its length as a `u32` big-endian. Maximum frame size: 16 MiB (larger frames close the connection). The same framing is used on the daemon socket and the holder sockets.
+Messages are encoded with `postcard`. On the byte stream each message is prefixed with its length as a `u32` big-endian. Maximum frame size: 16 MiB (larger frames close the connection). The same framing is used on the daemon socket and the holder sockets. A frame is written with one call (prefix and payload in one buffer); writers buffer frames and flush when their outgoing queue is empty, so a burst goes out in few writes.
 
 Protocol version 2. Three kinds of messages:
 
