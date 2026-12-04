@@ -27,8 +27,10 @@ pub struct HostSettings {
     /// Run on the server through the SSH exec channel, e.g.
     /// `comlink-agent bridge`.
     pub agent_command: String,
-    /// Decrypted OpenSSH private key.
-    pub private_key_openssh: String,
+    /// Decrypted OpenSSH private key, tried first.
+    pub private_key_openssh: Option<String>,
+    /// Tried after the key.
+    pub password: Option<String>,
     /// OpenSSH `known_hosts` file in the app's private storage.
     pub known_hosts_path: String,
 }
@@ -263,7 +265,18 @@ impl ComlinkHost {
                     settings.port
                 ))
             })?;
-        let key = parse_private_key(&settings.private_key_openssh)?;
+        let mut auth = Vec::new();
+        if let Some(key) = &settings.private_key_openssh {
+            auth.push(SshAuth::Key(Arc::new(parse_private_key(key)?)));
+        }
+        if let Some(password) = settings.password {
+            auth.push(SshAuth::Password(password));
+        }
+        if auth.is_empty() {
+            return Err(ComlinkError::InvalidSettings(
+                "no private key or password".into(),
+            ));
+        }
         let ask = move |p: &HostKeyPrompt| {
             verifier.trust_new_host(HostKeyPromptInfo {
                 host: p.host.clone(),
@@ -276,7 +289,7 @@ impl ComlinkHost {
             host: settings.host,
             port,
             user: settings.user,
-            auth: vec![SshAuth::Key(Arc::new(key))],
+            auth,
             agent_command: settings.agent_command,
             host_keys: Arc::new(KnownHostsFile {
                 path: PathBuf::from(settings.known_hosts_path),
