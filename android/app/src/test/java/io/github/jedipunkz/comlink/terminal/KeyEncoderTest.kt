@@ -22,6 +22,10 @@ class KeyEncoderTest {
         assertEquals("\u001b[24~", s(KeyEncoder.key(Key.F12)))
         assertEquals("\u001b[Z", s(KeyEncoder.key(Key.Tab, Modifiers(shift = true))))
         assertEquals("\r", s(KeyEncoder.key(Key.Enter)))
+        assertEquals("\u001b[13;5u", s(KeyEncoder.key(Key.Enter, Modifiers(ctrl = true))))
+        assertEquals("\u001b[13;2u", s(KeyEncoder.key(Key.Enter, Modifiers(shift = true))))
+        assertEquals("\u001b\r", s(KeyEncoder.key(Key.Enter, Modifiers(alt = true))))
+        assertEquals("\u001b[13;5u", s(KeyEncoder.text("\n", Modifiers(ctrl = true))))
         assertEquals("\u007f", s(KeyEncoder.key(Key.Backspace)))
         assertEquals("\u001b\u007f", s(KeyEncoder.key(Key.Backspace, Modifiers(alt = true))))
     }
