@@ -1,6 +1,6 @@
 # comlink — Design Document
 
-Status: Draft v0.3 (M1/M2 implemented, see §17)
+Status: Draft v0.3 (M1–M3 implemented, see §17)
 Date: 2026-12-04
 
 Changes from v0.2:
@@ -299,6 +299,16 @@ Snapshot encoding: `data` is a stream of terminal escape sequences that, written
 - The app keeps its own known-hosts store (host, port, key type, SHA-256 fingerprint).
 - First connection: the app shows the fingerprint and requires explicit confirmation (TOFU). The user can compare it with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the server.
 - Changed host key: connection refused, with a warning screen. No "continue anyway" button; the user must delete the old entry explicitly.
+- A host with any recorded key that differs from the offered key counts as changed, regardless of key algorithm. This prevents a man-in-the-middle from offering a different key type to turn a known host into a first-connection prompt.
+- Known-hosts storage is private (CLI: directory 0700, file 0600).
+
+#### Algorithms
+
+The client uses russh's defaults with these restrictions:
+
+- Host key signatures: Ed25519, ECDSA (P-256/384/521), RSA with SHA-256/512. SHA-1 `ssh-rsa` is not offered (also disabled by default in OpenSSH since 8.8).
+- Compression: none.
+- Key exchange includes strict KEX (Terrapin mitigation) and a post-quantum hybrid (`mlkem768x25519-sha256`); MACs exclude SHA-1; ciphers are AEAD or CTR only.
 
 ### 7.2 Client authentication
 
@@ -315,6 +325,14 @@ Snapshot encoding: `data` is a stream of terminal escape sequences that, written
 - Config and metadata files created with mode `0600`.
 - No secrets in logs. Terminal output is never logged.
 - OSC 52 clipboard reads (`?` queries) are always refused (§9).
+
+### 7.4 Supply chain
+
+- `cargo deny check` (`deny.toml`: RustSec advisories, yanked crates, license allow-list, crates.io as the only source) runs on every push, pull request and daily in CI.
+- Dependabot opens weekly update PRs for crates and GitHub Actions.
+- GitHub Actions are pinned to full commit SHAs; checkout does not persist credentials.
+- CI builds with `--locked`.
+- Advisory exceptions require an ID and a written reason in `deny.toml`.
 
 ## 8. Activity Detection and Notifications
 
@@ -521,12 +539,16 @@ App-side per-host settings: hostname, SSH port, username, key, agent command, cl
 
 | Milestone | Status | Notes |
 |---|---|---|
-| M1 | Done | Uses a loopback-only WebSocket listener, written before the SSH decision (v0.3). Replaced in M3. |
+| M1 | Done | |
 | M2 | Done | `comlink-cli` attaches with auto-reconnect; detach with `Ctrl-]`. |
-| M3–M8 | Not started | |
+| M3 | Done | SSH via `russh` (ring backend, chosen over aws-lc-rs for simpler Android cross-compilation). Daemon on a Unix socket with `SO_PEERCRED` check; `bridge` auto-starts it. WebSocket/TCP removed. |
+| M4–M8 | Not started | |
 
-Deviations in M1/M2 from the sections above:
+Deviations from the sections above:
 
-- Single process: no holders yet, so sessions do not survive agent restarts (M4).
-- Configuration via command-line flags; `agent.toml` is not read yet.
+- Single daemon process: no holders yet, so sessions do not survive daemon restarts (M4).
+- Configuration via command-line flags; `agent.toml` is not read yet. A daemon auto-started by `bridge` uses default settings.
+- The CLI's local mode runs `comlink-agent bridge` as a subprocess (an extra `Endpoint::Command` transport not described in §6); it is also what the bridge tests use.
+- Passphrase-protected key files are not prompted for in the CLI; use ssh-agent.
+- Host certificates (`@cert-authority`) are not supported; plain host keys only.
 - Session IDs are sequential integers; they are not secrets.

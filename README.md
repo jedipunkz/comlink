@@ -1,17 +1,19 @@
 # comlink
 
-Remote terminal for Android. Shell sessions run inside an agent on a remote host and survive client disconnects: close the app, switch networks, reconnect, and the session continues with the screen restored.
+Remote terminal for Android. Shell sessions run inside an agent on a remote host and survive client disconnects: close the app, switch networks, reconnect, and the session continues with the screen restored. Clients reach the agent over SSH.
 
-Design: [DESIGN.md](DESIGN.md). Status: M1/M2 (agent, client core, CLI). The Android app is not implemented yet.
+Design: [DESIGN.md](DESIGN.md). Status: M1–M3 (agent, client core, SSH transport, CLI). The Android app is not implemented yet.
+
+No telemetry. Self-hosted: no accounts, no third-party services.
 
 ## Crates
 
 | Crate | Role |
 |---|---|
-| `crates/comlink-proto` | Wire protocol (postcard over WebSocket binary frames) |
-| `crates/comlink-agent` | Server daemon: PTY sessions, ring buffer, snapshots |
-| `crates/comlink-core` | Client library: connection, resume, reconnect, VT model |
-| `crates/comlink-cli` | Desktop client for testing |
+| `crates/comlink-proto` | Wire protocol (postcard, length-prefixed frames) |
+| `crates/comlink-agent` | Server: `daemon` (sessions, Unix socket) and `bridge` (SSH exec relay) |
+| `crates/comlink-core` | Client library: SSH, connection, resume, reconnect, VT model |
+| `crates/comlink-cli` | Command-line client |
 
 ## Build
 
@@ -19,31 +21,30 @@ Requires Rust 1.88+.
 
 ```sh
 cargo build --release
-cargo test --workspace
+cargo test --workspace                      # SSH tests are skipped
+cargo test --workspace -- --include-ignored # also SSH tests; needs sshd + ssh-keygen
 ```
 
-## Usage
+## Server setup
 
-On the server:
+1. Install `comlink-agent` somewhere in the `PATH` that non-interactive SSH sessions see (e.g. `/usr/local/bin`), or pass the full path with `--agent-command` on the client.
+2. Make sure your client's public key is in `~/.ssh/authorized_keys`.
+
+Nothing else: the first client connection runs `comlink-agent bridge` over SSH, which starts `comlink-agent daemon` if needed. The daemon listens only on a Unix socket in `$XDG_RUNTIME_DIR/comlink/` (fallback `~/.local/state/comlink/run/`, mode 0700). Daemon log: `daemon.log` in that directory.
+
+To run the daemon yourself (e.g. under systemd): `comlink-agent daemon --help`.
+
+## Client usage
 
 ```sh
-./target/release/comlink-agent            # listens on 127.0.0.1:7443
+comlink-cli --ssh me@server new --name work     # create + attach (detach: Ctrl-])
+comlink-cli --ssh me@server:2222 list           # SSH port in the target ...
+comlink-cli --ssh me@server -p 2222 list        # ... or with -p
+comlink-cli --ssh me@server attach 1
+comlink-cli --ssh me@server kill 1
+export COMLINK_SSH=me@server                    # default target
 ```
 
-The agent accepts loopback addresses only, because authentication is not implemented yet (M3). From another machine, use an SSH tunnel:
-
-```sh
-ssh -N -L 7443:127.0.0.1:7443 user@server
-```
-
-On the client:
-
-```sh
-comlink-cli new --name work               # create + attach
-comlink-cli list
-comlink-cli attach 1                      # detach with Ctrl-]
-comlink-cli kill 1
-comlink-cli --url ws://127.0.0.1:7443 list  # or set COMLINK_URL
-```
-
-Run `comlink-agent --help` for options (shell, scrollback size, session limit).
+- Keys: ssh-agent (`$SSH_AUTH_SOCK`), then `~/.ssh/id_ed25519`, `id_ecdsa`, `id_rsa`; or `-i FILE`. Passphrase-protected key files are only usable through ssh-agent.
+- Host keys: confirmed on first connection (type `yes`) and stored in `~/.config/comlink/known_hosts`. A changed host key is refused; delete the line to accept a new key.
+- Without `--ssh`, the CLI talks to the agent on the local machine (runs `comlink-agent bridge`; `--socket PATH` connects to a daemon socket directly).

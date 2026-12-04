@@ -1,12 +1,15 @@
-//! Desktop CLI client for manual testing (DESIGN.md §10).
+//! Desktop CLI client (DESIGN.md §13).
+
+mod endpoint;
 
 use std::io::{Read, Write};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use comlink_core::Connection;
 use comlink_core::session::{self, SessionConfig, SessionEvent};
+use comlink_core::{Connection, Endpoint};
 use crossterm::terminal;
+use endpoint::EndpointArgs;
 
 /// Detach key: Ctrl-]
 const DETACH_KEY: u8 = 0x1d;
@@ -15,9 +18,8 @@ const CLIENT_NAME: &str = concat!("comlink-cli/", env!("CARGO_PKG_VERSION"));
 #[derive(Debug, Parser)]
 #[command(version, about = "comlink command-line client")]
 struct Args {
-    /// Agent URL.
-    #[arg(long, env = "COMLINK_URL", default_value = "ws://127.0.0.1:7443")]
-    url: String,
+    #[command(flatten)]
+    endpoint: EndpointArgs,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -47,9 +49,12 @@ enum Cmd {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    // Unknown host keys are confirmed interactively here, before any raw-mode
+    // attach; reconnects later reject unknown keys.
+    let endpoint = args.endpoint.build(true)?;
     match args.cmd {
         Cmd::List => {
-            let mut c = connect(&args.url).await?;
+            let mut c = connect(&endpoint).await?;
             let sessions = c.list_sessions().await?;
             c.close().await;
             println!(
@@ -80,19 +85,23 @@ async fn main() -> Result<()> {
             command,
         } => {
             let (cols, rows) = term_size();
-            let mut c = connect(&args.url).await?;
+            let mut c = connect(&endpoint).await?;
             let command = (!command.is_empty()).then_some(command);
             let s = c.create_session(name, cols, rows, command).await?;
             c.close().await;
             if detached {
                 println!("{}", s.id);
             } else {
-                attach(&args.url, s.id).await?;
+                attach(&args.endpoint, s.id).await?;
             }
         }
-        Cmd::Attach { session_id } => attach(&args.url, session_id).await?,
+        Cmd::Attach { session_id } => {
+            // Fail fast (and confirm the host key) before entering raw mode.
+            connect(&endpoint).await?.close().await;
+            attach(&args.endpoint, session_id).await?
+        }
         Cmd::Kill { session_id } => {
-            let mut c = connect(&args.url).await?;
+            let mut c = connect(&endpoint).await?;
             c.kill_session(&session_id).await?;
             c.close().await;
         }
@@ -108,10 +117,10 @@ fn term_size() -> (u16, u16) {
     }
 }
 
-async fn connect(url: &str) -> Result<Connection> {
-    Connection::connect(url, CLIENT_NAME)
+async fn connect(endpoint: &Endpoint) -> Result<Connection> {
+    Connection::connect(endpoint, CLIENT_NAME)
         .await
-        .with_context(|| format!("connect to {url}"))
+        .with_context(|| format!("connect to {endpoint:?}"))
 }
 
 /// Restores the local terminal on drop.
@@ -138,10 +147,10 @@ fn set_title(out: &mut impl Write, title: &str) {
     let _ = write!(out, "\x1b]0;{title}\x07");
 }
 
-async fn attach(url: &str, session_id: String) -> Result<()> {
+async fn attach(endpoint_args: &EndpointArgs, session_id: String) -> Result<()> {
     let (cols, rows) = term_size();
     let (handle, mut events) = session::spawn(SessionConfig {
-        url: url.to_string(),
+        endpoint: endpoint_args.build(false)?,
         client_name: CLIENT_NAME.into(),
         session_id: session_id.clone(),
         cols,

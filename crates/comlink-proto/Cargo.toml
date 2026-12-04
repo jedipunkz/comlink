@@ -6,6 +6,13 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-postcard = { version = "1.2.0", features = ["use-std"] }
+postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
 serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["io-util"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["full"] }
+
+[features]
+io = ["dep:tokio"]

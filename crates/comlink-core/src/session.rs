@@ -18,7 +18,8 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until};
 
 use crate::{
-    Applied, Backoff, ConnReceiver, ConnSender, Connection, Error, PendingInput, TerminalState,
+    Applied, Backoff, ConnReceiver, ConnSender, Connection, Endpoint, Error, PendingInput,
+    TerminalState,
 };
 
 pub const PING_INTERVAL: Duration = Duration::from_secs(15);
@@ -30,7 +31,7 @@ const PENDING_INPUT_CAP: usize = 4096;
 
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
-    pub url: String,
+    pub endpoint: Endpoint,
     pub client_name: String,
     pub session_id: SessionId,
     pub cols: u16,
@@ -163,7 +164,7 @@ impl Driver {
         loop {
             let end = match tokio::time::timeout(
                 CONNECT_TIMEOUT,
-                Connection::connect(&self.cfg.url, &self.cfg.client_name),
+                Connection::connect(&self.cfg.endpoint, &self.cfg.client_name),
             )
             .await
             {
@@ -171,6 +172,7 @@ impl Driver {
                     let (tx, rx) = conn.split();
                     self.attached(tx, rx, &mut backoff).await
                 }
+                Ok(Err(e)) if e.is_fatal() => End::Fatal(e.to_string()),
                 Ok(Err(e)) => End::Lost(e),
                 Err(_) => End::Lost(Error::Timeout),
             };
