@@ -1,0 +1,18 @@
+[package]
+name = "comlink-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+comlink-proto = { version = "0.1.0", path = "../comlink-proto" }
+futures-util = "0.3.34"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["net", "time", "sync", "macros", "rt"] }
+tokio-tungstenite = "0.30.0"
+vt100 = "0.18.1"
+
+[dev-dependencies]
+comlink-agent = { path = "../comlink-agent" }
+tokio = { version = "1.54.1", features = ["full"] }
