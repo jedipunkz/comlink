@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use comlink_proto::frame::{MAX_FRAME, encode_frame, read_frame};
 use comlink_proto::{
     ChannelId, ClientMsg, ErrorBody, ErrorCode, Limits, PROTOCOL_VERSION, Reply, Request,
@@ -444,7 +444,17 @@ async fn forward(
     mut events: mpsc::Receiver<SubEvent>,
     out: mpsc::Sender<ServerMsg>,
 ) {
-    while let Some(ev) = events.recv().await {
+    let mut held = None;
+    loop {
+        let ev = match held.take() {
+            Some(ev) => ev,
+            None => match events.recv().await {
+                Some(ev) => ev,
+                None => return,
+            },
+        };
+        let (ev, next) = coalesce(ev, || events.try_recv().ok());
+        held = next;
         let last = matches!(ev, SubEvent::Exited { .. });
         for msg in messages(ch, ev) {
             if out.send(msg).await.is_err() {
@@ -457,24 +467,60 @@ async fn forward(
     }
 }
 
+/// Merge output chunks that are already queued behind `first` into one, up
+/// to [`OUTPUT_CHUNK`] bytes, so that a client that fell behind receives
+/// fewer, larger messages (#9). Nothing waits for more output: an idle
+/// queue sends the chunk as it is. Returns the merged event and the first
+/// queued event that could not be merged.
+fn coalesce(
+    first: SubEvent,
+    mut try_next: impl FnMut() -> Option<SubEvent>,
+) -> (SubEvent, Option<SubEvent>) {
+    let SubEvent::Output { offset, bytes } = first else {
+        return (first, None);
+    };
+    let mut merged: Option<BytesMut> = None;
+    let mut len = bytes.len();
+    let mut held = None;
+    while len < OUTPUT_CHUNK {
+        let Some(ev) = try_next() else { break };
+        match &ev {
+            SubEvent::Output {
+                offset: o,
+                bytes: b,
+            } if *o == offset + len as u64 && len + b.len() <= OUTPUT_CHUNK => {
+                merged
+                    .get_or_insert_with(|| {
+                        let mut m = BytesMut::with_capacity(OUTPUT_CHUNK);
+                        m.extend_from_slice(&bytes);
+                        m
+                    })
+                    .extend_from_slice(b);
+                len += b.len();
+            }
+            _ => {
+                held = Some(ev);
+                break;
+            }
+        }
+    }
+    let bytes = merged.map_or(bytes, BytesMut::freeze);
+    (SubEvent::Output { offset, bytes }, held)
+}
+
 /// Protocol messages for one subscription event.
 fn messages(ch: ChannelId, ev: SubEvent) -> Vec<ServerMsg> {
-    let output = |offset: u64, bytes: &[u8]| ServerMsg::Output {
-        ch,
-        offset,
-        bytes: bytes.to_vec(),
-    };
+    let output = |offset: u64, bytes: Bytes| ServerMsg::Output { ch, offset, bytes };
     match ev {
-        SubEvent::Resume(Resume::Incremental { offset, bytes }) => bytes
-            .chunks(OUTPUT_CHUNK)
-            .scan(offset, |off, chunk| {
-                let msg = output(*off, chunk);
-                *off += chunk.len() as u64;
-                Some(msg)
+        SubEvent::Resume(Resume::Incremental { offset, bytes }) => (0..bytes.len())
+            .step_by(OUTPUT_CHUNK)
+            .map(|start| {
+                let end = (start + OUTPUT_CHUNK).min(bytes.len());
+                output(offset + start as u64, bytes.slice(start..end))
             })
             .collect(),
         SubEvent::Resume(Resume::Snapshot(snapshot)) => vec![ServerMsg::Snapshot { ch, snapshot }],
-        SubEvent::Output { offset, bytes } => vec![output(offset, &bytes)],
+        SubEvent::Output { offset, bytes } => vec![output(offset, bytes)],
         SubEvent::Exited { exit_code } => vec![ServerMsg::Exited { ch, exit_code }],
     }
 }
@@ -506,6 +552,57 @@ mod tests {
                 (100 + 2 * c, 10)
             ]
         );
+    }
+
+    fn out(offset: u64, bytes: &[u8]) -> SubEvent {
+        SubEvent::Output {
+            offset,
+            bytes: Bytes::copy_from_slice(bytes),
+        }
+    }
+
+    fn output_of(ev: &SubEvent) -> (u64, &[u8]) {
+        match ev {
+            SubEvent::Output { offset, bytes } => (*offset, bytes),
+            _ => panic!("not output"),
+        }
+    }
+
+    #[test]
+    fn queued_contiguous_output_is_merged() {
+        let mut queue = vec![out(14, b"!"), out(10, b"def"), out(7, b"abc")];
+        let (ev, held) = coalesce(out(4, b"xyz"), || queue.pop());
+        assert_eq!(output_of(&ev), (4, &b"xyzabcdef"[..]));
+        // A gap stops merging; the event is kept for the next round.
+        assert_eq!(output_of(&held.unwrap()), (14, &b"!"[..]));
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn merging_stops_at_chunk_size_and_at_other_events() {
+        // Full: nothing more is read.
+        let big = vec![1u8; OUTPUT_CHUNK - 2];
+        let mut queue = vec![out(OUTPUT_CHUNK as u64, b"zz"), out(2, &big)];
+        let (ev, held) = coalesce(out(0, b"ab"), || queue.pop());
+        assert_eq!(output_of(&ev).1.len(), OUTPUT_CHUNK);
+        assert!(held.is_none());
+        assert_eq!(queue.len(), 1);
+        // The next chunk would not fit: it is held.
+        let big = vec![1u8; OUTPUT_CHUNK - 3];
+        let mut queue = vec![out(OUTPUT_CHUNK as u64 - 1, b"zz"), out(2, &big)];
+        let (ev, held) = coalesce(out(0, b"ab"), || queue.pop());
+        assert_eq!(output_of(&ev).1.len(), OUTPUT_CHUNK - 1);
+        assert_eq!(output_of(&held.unwrap()).0, OUTPUT_CHUNK as u64 - 1);
+
+        let mut queue = vec![SubEvent::Exited { exit_code: Some(0) }];
+        let (ev, held) = coalesce(out(0, b"ab"), || queue.pop());
+        assert_eq!(output_of(&ev), (0, &b"ab"[..]));
+        assert!(matches!(held, Some(SubEvent::Exited { .. })));
+
+        let (ev, held) = coalesce(SubEvent::Exited { exit_code: None }, || {
+            panic!("must not read ahead")
+        });
+        assert!(matches!(ev, SubEvent::Exited { .. }) && held.is_none());
     }
 
     #[test]
