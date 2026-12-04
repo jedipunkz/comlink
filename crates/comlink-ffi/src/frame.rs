@@ -28,9 +28,10 @@ impl From<vt100::Color> for TermColor {
 
 /// Cells `col .. col + width` of a row, all with the same style.
 ///
-/// A double-width character (CJK, emoji) is always a span of its own with
-/// `width` 2, so the UI can draw it centered over two cells; other spans
-/// hold one character per cell.
+/// Spans with more than one cell hold ASCII only, one character per cell,
+/// so the UI can draw them as one string in a monospace font. Any other
+/// character (box drawing, CJK, emoji) is a span of its own covering its
+/// `width` cells (2 for double-width), for the UI to fit into the cells.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct Span {
     pub col: u32,
@@ -137,9 +138,10 @@ pub(crate) fn row_spans(screen: &vt100::Screen, row: u16) -> Vec<Span> {
         } else {
             " "
         };
-        if cell.is_wide() {
+        if cell.is_wide() || !text.is_ascii() {
             flush(&mut run, &mut spans);
-            spans.push(style.span(col, 2, text.to_string()));
+            let width = if cell.is_wide() { 2 } else { 1 };
+            spans.push(style.span(col, width, text.to_string()));
             continue;
         }
         match &mut run {
@@ -244,6 +246,19 @@ mod tests {
         assert_eq!(
             summary,
             vec![(0, 1, "a"), (1, 2, "日"), (3, 2, "本"), (5, 1, "b")]
+        );
+    }
+
+    #[test]
+    fn non_ascii_narrow_characters_get_their_own_span() {
+        let s = spans("ab─│é".as_bytes());
+        let summary: Vec<(u32, u32, &str)> = s
+            .iter()
+            .map(|s| (s.col, s.width, s.text.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![(0, 2, "ab"), (2, 1, "─"), (3, 1, "│"), (4, 1, "é")]
         );
     }
 
