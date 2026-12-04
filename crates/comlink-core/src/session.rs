@@ -52,6 +52,9 @@ pub enum SessionEvent {
     Output(Vec<u8>),
     /// Input was discarded because the offline buffer is full.
     InputDropped(usize),
+    /// The agent discarded input because the program has not read earlier
+    /// input yet (e.g. it is busy or stopped). The connection stays up.
+    InputRejected,
     /// The session's process exited. The task ends after this.
     Exited {
         exit_code: Option<u32>,
@@ -380,6 +383,11 @@ impl Driver {
                         End::Fatal(format!("{code:?}: {message}"))
                     }
                     SessionExited => End::Exited(None),
+                    InputOverflow => {
+                        drop(term);
+                        self.emit(SessionEvent::InputRejected);
+                        return Ok(None);
+                    }
                     _ => return Err(Error::Agent { code, message }),
                 }));
             }

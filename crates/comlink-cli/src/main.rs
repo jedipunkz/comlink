@@ -205,6 +205,10 @@ async fn attach(endpoint_args: &EndpointArgs, session_id: String) -> Result<()> 
                         set_title(&mut out, &format!("comlink: {session_id} [offline; {n} input bytes dropped]"));
                         out.flush()?;
                     }
+                    SessionEvent::InputRejected => {
+                        set_title(&mut out, &format!("comlink: {session_id} [program is not reading input; input dropped]"));
+                        out.flush()?;
+                    }
                     SessionEvent::Exited { exit_code } => {
                         break format!("session exited (code {})", exit_code.map_or("?".into(), |c| c.to_string()));
                     }

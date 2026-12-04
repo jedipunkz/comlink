@@ -116,9 +116,23 @@ Runtime directory: `$XDG_RUNTIME_DIR/comlink/` if set, else `~/.local/state/coml
 
 Key crates: `tokio`, `portable-pty`, `vt100`, `serde`, `postcard`, `tracing`, `nix` (peer credentials, setsid).
 
+#### Session internals
+
+```
+SessionManager ── id → SessionHandle ──(messages)──▶ session actor (one tokio task)
+                                                    ├─ SessionCore: ring buffer + vt100 model + resume logic (no I/O)
+                                                    ├─ PtyBackend:  LocalPty today, holder connection in M4 (§5.6)
+                                                    └─ subscribers: one bounded queue per attached client
+```
+
+- Only the actor touches a session's state; there is no lock on the output path. Connections talk to it with messages.
+- Input never waits: it goes into a per-session queue with a 1 MiB budget of bytes not yet read by the program. Input beyond the budget is rejected with `InputOverflow` (reported once until input is accepted again), so a program that stops reading cannot stall the client connection.
+- Process spawn runs on a blocking thread outside the registry lock.
+
 #### Session lifetime
 
 - A session lives until its process exits or it is explicitly killed.
+- `KillSession` signals every process group in the session (on Linux found via `/proc/<pid>/stat`, plus the terminal's foreground group): `SIGHUP`, then `SIGTERM` after 3 s, then `SIGKILL` after 2 more seconds. The session stays listed until it has exited; `SessionKilled` is sent then.
 - Optional idle timeout (default: none).
 - Exited sessions stay in the list until removed or 24 h after exit.
 
@@ -165,7 +179,7 @@ Because the server keeps its own terminal model, a snapshot is always available,
 ### 5.3 Acknowledgement and flow control
 
 - The client sends `Ack { offset }` periodically (every 64 KiB). Reserved for metrics; not used for flow control.
-- Each attached client reads live output from a bounded queue (256 chunks). A client too slow to keep up overflows the queue; the agent then resyncs it with a replay if it is at most 1 MiB behind, otherwise with a snapshot. This keeps `cat hugefile` from overwhelming a slow mobile link.
+- Each attached client reads live output from a bounded queue (256 chunks). A client too slow to keep up overflows the queue and is marked stale; once its queue has drained, the agent resyncs it with a replay if it is at most 1 MiB behind, otherwise with a snapshot. This keeps `cat hugefile` from overwhelming a slow mobile link.
 - The PTY is never blocked by slow clients: the shell keeps running at full speed.
 
 ### 5.4 Multiple attached clients

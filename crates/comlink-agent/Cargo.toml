@@ -7,9 +7,10 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow = "1.0.105"
+bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive"] }
 comlink-proto = { version = "0.1.0", path = "../comlink-proto", features = ["io"] }
-nix = { version = "0.32.0", features = ["user", "fs", "process", "socket"] }
+nix = { version = "0.32.0", features = ["signal", "user", "fs", "process", "socket"] }
 portable-pty = "0.9.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["full"] }
@@ -21,4 +22,4 @@ vt100 = "0.18.1"
 comlink-core = { path = "../comlink-core" }
 nix = { version = "0.32.0", features = ["signal", "user", "fs", "process", "socket"] }
 tempfile = "3.27.0"
-tokio = { version = "1.54.1", features = ["full"] }
+tokio = { version = "1.54.1", features = ["full", "test-util"] }
