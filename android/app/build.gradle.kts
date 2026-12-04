@@ -79,13 +79,28 @@ android {
         applicationId = "io.github.jedipunkz.comlink"
         minSdk = 26
         targetSdk = 37
-        versionCode = 1
+        // CI sets the run number, so that each published APK installs over
+        // the previous one.
+        versionCode = System.getenv("COMLINK_VERSION_CODE")?.toInt() ?: 1
         versionName = "0.1.0"
+    }
+
+    // The release key of published APKs (.github/workflows/release.yml).
+    // Without it, release builds are unsigned.
+    val keystore = System.getenv("COMLINK_KEYSTORE")
+    if (keystore != null) {
+        signingConfigs.create("release") {
+            storeFile = file(keystore)
+            storePassword = System.getenv("COMLINK_KEYSTORE_PASSWORD")
+            keyAlias = "comlink"
+            keyPassword = System.getenv("COMLINK_KEYSTORE_PASSWORD")
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.findByName("release")
         }
     }
 

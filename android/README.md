@@ -4,6 +4,33 @@ Kotlin / Jetpack Compose client. It talks to `comlink-core` through the
 `comlink-ffi` crate (UniFFI); the Gradle build compiles the Rust library and
 generates the Kotlin bindings.
 
+## Install
+
+Every push to `main` that passes CI publishes a signed APK as the
+`android-latest` prerelease. On the phone, open
+
+https://github.com/jedipunkz/comlink/releases/download/android-latest/comlink.apk
+
+and allow the browser to install unknown apps when asked. Opening the same URL
+again installs the newer build over the old one; the device key is kept.
+
+### Release key (maintainers)
+
+The workflow (`.github/workflows/release.yml`) signs with a key kept in two
+repository secrets. Create them once; keep the key file and its password:
+APKs signed with another key do not install over existing ones.
+
+```sh
+mkdir -p ~/.config/comlink-release && cd ~/.config/comlink-release
+openssl rand -hex 24 > password && chmod 600 password
+keytool -genkeypair -keystore release.p12 -storetype PKCS12 -alias comlink \
+  -keyalg RSA -keysize 4096 -validity 10000 -dname CN=comlink \
+  -storepass "$(cat password)" -keypass "$(cat password)"
+chmod 600 release.p12
+base64 -i release.p12 | gh secret set ANDROID_KEYSTORE_BASE64 -R jedipunkz/comlink
+gh secret set ANDROID_KEYSTORE_PASSWORD -R jedipunkz/comlink < password
+```
+
 ## Requirements
 
 - JDK 17 or newer
