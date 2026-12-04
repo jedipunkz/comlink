@@ -166,6 +166,8 @@ pub enum ErrorCode {
     SpawnFailed,
     InvalidRequest,
     Internal,
+    /// Input was discarded: the program has not read earlier input yet.
+    InputOverflow,
 }
 
 #[derive(Debug, thiserror::Error)]
