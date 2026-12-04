@@ -1,6 +1,5 @@
 //! `comlink-agent daemon`: owns sessions and serves clients on a Unix socket.
 
-use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,7 +7,7 @@ use anyhow::Context;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinHandle;
 
-use crate::runtime::{DaemonLock, FileId, RuntimeDir, path_id};
+use crate::runtime::{DaemonLock, FileId, OpenDir, RuntimeDir, path_id};
 use crate::server::serve;
 use crate::session::{SessionConfig, SessionManager};
 
@@ -21,6 +20,7 @@ pub async fn run(rt: RuntimeDir, cfg: SessionConfig) -> anyhow::Result<()> {
 
 /// The socket, the lock and the accept loop serving that socket.
 struct Endpoint {
+    dir: OpenDir,
     lock: DaemonLock,
     socket: FileId,
     accept: JoinHandle<std::io::Result<()>>,
@@ -33,12 +33,13 @@ impl Drop for Endpoint {
 }
 
 fn open_endpoint(rt: &RuntimeDir, manager: &Arc<SessionManager>) -> anyhow::Result<Endpoint> {
-    rt.ensure()?;
-    let lock = rt.lock()?;
-    let (listener, socket) = rt.bind()?;
+    let dir = rt.ensure()?;
+    let lock = dir.lock()?;
+    let (listener, socket) = dir.bind()?;
     tracing::info!(path = %rt.socket_path().display(), pid = std::process::id(), "listening");
     let accept = tokio::spawn(serve(listener, Arc::clone(manager)));
     Ok(Endpoint {
+        dir,
         lock,
         socket,
         accept,
@@ -67,10 +68,8 @@ pub async fn run_with_watchdog(
         }
     };
     tracing::info!("shutting down; running sessions are terminated");
-    if let Some(ep) = &endpoint
-        && path_id(&rt.socket_path()) == Some(ep.socket)
-    {
-        let _ = fs::remove_file(rt.socket_path());
+    if let Some(ep) = &endpoint {
+        ep.dir.remove_socket(ep.socket);
     }
     result
 }

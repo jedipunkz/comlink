@@ -105,7 +105,7 @@ One binary with three roles. Runs as a normal user; never requires root.
 | `comlink-agent holder` | One per session, lives as long as the session | Owns the PTY master, child process, ring buffer and VT model (§5.6). Started by the daemon. |
 | `comlink-agent bridge` | One per client connection | Started by sshd through the SSH exec channel. Connects stdin/stdout to the daemon's Unix socket. Starts the daemon if it is not running. |
 
-Runtime directory: `~/.local/state/comlink/run/` (`/tmp/comlink-<uid>/` if that socket path would exceed the Unix socket limit). Mode `0700`, owned by the user; checked before use.
+Runtime directory: `~/.local/state/comlink/run/` (`/tmp/comlink-<uid>/` if that socket path would exceed the Unix socket limit). Mode `0700`, owned by the user; checked before use through a descriptor opened with `O_NOFOLLOW`, and every ancestor must be owned by root or the user and not writable by others unless sticky. The lock file, the log and the socket are created relative to that descriptor.
 
 - Not `$XDG_RUNTIME_DIR`: logind deletes it when the user's last login session ends, and it is unset in some contexts (`UsePAM no`, cron, `su`). A daemon and a bridge that disagree on the directory, or a directory that vanishes, lead to a second daemon and unreachable sessions.
 - The daemon checks every 10 s that its socket and lock file are still the files it created (device and inode). If they were removed, it re-creates them. If another daemon has taken the directory over, it logs an error and keeps running, so its sessions are not killed.
@@ -360,7 +360,7 @@ The client uses russh's defaults with these restrictions:
 ### 7.3 Agent hardening
 
 - Runs as the invoking user; never requires root.
-- No network listener. Only Unix sockets in a `0700` directory; every socket accept checks `SO_PEERCRED` UID equals the agent's UID.
+- No network listener. Only Unix sockets in a `0700` directory; every socket accept checks `SO_PEERCRED` UID equals the agent's UID, and the bridge checks the daemon's UID the same way before relaying.
 - Config and metadata files created with mode `0600`.
 - Environment: a daemon started by `bridge` receives only an allowlist of the bridge's environment (`HOME`, `USER`, `LOGNAME`, `SHELL`, `PATH`, `LANG`, `LC_*`, `TZ`, `TMPDIR`, `XDG_*` except `XDG_SESSION_*`, `RUST_LOG`) and runs in `$HOME`. Sessions never inherit `SSH_AUTH_SOCK`, `SSH_CONNECTION`, `SSH_CLIENT`, `SSH_TTY`, `SSH_ORIGINAL_COMMAND` or `DISPLAY`, even from a daemon started by hand. Otherwise every session could use the agent forwarded by whichever SSH connection started the daemon.
 - No secrets in logs. Terminal output is never logged.

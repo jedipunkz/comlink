@@ -3,9 +3,7 @@
 //! Run by sshd through an exec channel (DESIGN.md §6.2). Starts the daemon if
 //! it is not running.
 
-use std::fs::OpenOptions;
 use std::io::ErrorKind;
-use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -14,7 +12,7 @@ use anyhow::{Context, bail};
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 
-use crate::runtime::RuntimeDir;
+use crate::runtime::{OpenDir, RuntimeDir};
 
 const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -32,8 +30,8 @@ fn keep_env(name: &str) -> bool {
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub async fn run(rt: RuntimeDir) -> anyhow::Result<()> {
-    rt.ensure()?;
-    let stream = connect_or_start(&rt).await?;
+    let dir = rt.ensure()?;
+    let stream = connect_or_start(&dir).await?;
     let (mut from_daemon, mut to_daemon) = stream.into_split();
     let mut stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
@@ -59,23 +57,24 @@ pub async fn run(rt: RuntimeDir) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn connect_or_start(rt: &RuntimeDir) -> anyhow::Result<UnixStream> {
+async fn connect_or_start(dir: &OpenDir) -> anyhow::Result<UnixStream> {
+    let rt = dir.runtime();
     let sock = rt.socket_path();
-    match UnixStream::connect(&sock).await {
+    match dir.connect().await {
         Ok(s) => return Ok(s),
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {}
         Err(e) => return Err(e).with_context(|| format!("connect {}", sock.display())),
     }
-    spawn_daemon(rt)?;
+    spawn_daemon(dir)?;
     let deadline = Instant::now() + DAEMON_START_TIMEOUT;
     loop {
-        match UnixStream::connect(&sock).await {
+        match dir.connect().await {
             Ok(s) => return Ok(s),
             Err(e) if Instant::now() >= deadline => {
                 bail!(
                     "daemon did not start within {:?} ({e}); see {}",
                     DAEMON_START_TIMEOUT,
-                    rt.root().join("daemon.log").display()
+                    rt.log_path().display()
                 )
             }
             Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
@@ -85,15 +84,10 @@ async fn connect_or_start(rt: &RuntimeDir) -> anyhow::Result<UnixStream> {
 
 /// Start `comlink-agent daemon` in a new session so that it outlives this
 /// bridge and the SSH connection.
-fn spawn_daemon(rt: &RuntimeDir) -> anyhow::Result<()> {
+fn spawn_daemon(dir: &OpenDir) -> anyhow::Result<()> {
+    let rt = dir.runtime();
     let exe = std::env::current_exe().context("locate comlink-agent executable")?;
-    let log_path = rt.root().join("daemon.log");
-    let log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(&log_path)
-        .with_context(|| format!("open {}", log_path.display()))?;
+    let log = dir.open_log()?;
     let mut cmd = Command::new(exe);
     cmd.env_clear()
         .envs(std::env::vars_os().filter(|(k, _)| k.to_str().is_some_and(keep_env)));
