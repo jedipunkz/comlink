@@ -1,6 +1,6 @@
 # comlink — Design Document
 
-Status: Draft v0.1
+Status: Draft v0.2 (M1/M2 implemented, see §14)
 Date: 2026-12-04
 
 ## 1. Overview
@@ -148,7 +148,8 @@ Because the server keeps its own terminal model, a snapshot is always available,
 ### 5.3 Acknowledgement and flow control
 
 - The client sends `Ack { offset }` periodically (e.g. every 64 KiB or 200 ms). Used for metrics and to bound unacked data in flight.
-- If unacked data exceeds a window (default 1 MiB), the agent stops sending live bytes and, when the client catches up, may switch to a snapshot instead of replaying everything. This keeps `cat hugefile` from overwhelming a slow mobile link. The PTY itself is never blocked: the shell keeps running at full speed.
+- Implementation (M1): each attached client reads live output from a bounded broadcast channel (256 chunks). A client too slow to keep up overflows the channel; the agent then resyncs it with a replay if it is at most 1 MiB behind, otherwise with a snapshot. `Ack` is accepted but not yet used.
+- Original plan: if unacked data exceeds a window (default 1 MiB), the agent stops sending live bytes and, when the client catches up, may switch to a snapshot instead of replaying everything. This keeps `cat hugefile` from overwhelming a slow mobile link. The PTY itself is never blocked: the shell keeps running at full speed.
 
 ### 5.4 Multiple attached clients
 
@@ -180,7 +181,7 @@ Client → Agent:
 | Message | Fields | Purpose |
 |---|---|---|
 | `Hello` | `protocol_version`, `client_name` | Start handshake |
-| `AuthResponse` | `device_id`, `signature` | Answer challenge |
+| `AuthResponse` | `device_id`, `signature` | Answer challenge (M3) |
 | `ListSessions` | — | Enumerate sessions |
 | `CreateSession` | `name?`, `cols`, `rows`, `command?`, `env?` | New PTY session |
 | `Attach` | `session_id`, `last_offset?`, `cols`, `rows` | Attach / resume |
@@ -188,22 +189,29 @@ Client → Agent:
 | `Input` | `session_id`, `bytes` | Keystrokes / paste |
 | `Resize` | `session_id`, `cols`, `rows` | Window size change |
 | `Ack` | `session_id`, `offset` | Output received up to offset |
-| `KillSession` | `session_id`, `signal?` | Terminate session |
+| `KillSession` | `session_id` | Terminate a session, or remove an exited one |
 | `Ping` | `nonce` | Liveness |
 
 Agent → Client:
 
 | Message | Fields | Purpose |
 |---|---|---|
-| `HelloAck` | `protocol_version`, `agent_version`, `challenge` | Handshake + auth challenge |
-| `AuthResult` | `ok`, `reason?` | Auth outcome |
-| `SessionList` | `[SessionInfo]` | id, name, created_at, last_active, size, attached_clients |
+| `HelloAck` | `protocol_version`, `agent_version`, `challenge` (M3) | Handshake + auth challenge |
+| `AuthResult` | `ok`, `reason?` | Auth outcome (M3) |
+| `SessionList` | `[SessionInfo]` | id, name, created_at, last_active, size, attached_clients, exited |
+| `SessionCreated` | `SessionInfo` | Reply to `CreateSession` |
 | `Attached` | `session_id`, `mode: Incremental \| Snapshot` | Attach result |
-| `Snapshot` | `session_id`, `offset`, `screen`, `scrollback`, `modes`, `cursor` | Full state |
+| `Detached` | `session_id` | Reply to `Detach` |
+| `Snapshot` | `session_id`, `offset`, `cols`, `rows`, `data` | Full state (see below) |
 | `Output` | `session_id`, `offset`, `bytes` | PTY output starting at offset |
-| `SessionExited` | `session_id`, `exit_status` | Shell ended |
+| `SessionExited` | `session_id`, `exit_code` | Shell ended |
+| `SessionKilled` | `session_id` | Reply to `KillSession` |
 | `Pong` | `nonce` | Liveness |
 | `Error` | `code`, `message` | Error |
+
+Snapshot encoding: `data` is a stream of terminal escape sequences that, written to a freshly reset terminal of `cols` x `rows`, reproduces scrollback, screen, cursor and input modes (full reset, scrollback lines, alternate-screen switch if active, then `vt100::Screen::state_formatted()`). This lets the CLI write a snapshot straight to the local terminal and the app feed it into its own VT model, with no separate cell format. Limitation: while the alternate screen is active, the main screen underneath is not transferred.
+
+A `Snapshot` may also arrive mid-stream (flow-control resync, §5.3); clients must handle it at any time.
 
 ### 6.3 Liveness
 
@@ -287,14 +295,28 @@ resize_policy = "latest"       # latest | smallest
 
 | # | Deliverable | Done when |
 |---|---|---|
-| M1 | `comlink-proto` + `comlink-agent` with PTY sessions, ring buffer, WebSocket/TLS | Agent runs; sessions listed and created via test client |
+| M1 | `comlink-proto` + `comlink-agent` with PTY sessions, ring buffer, WebSocket (plain, loopback only) | Agent runs; sessions listed and created via test client |
 | M2 | `comlink-core` + `comlink-cli` with resume (incremental + snapshot) | Kill CLI, reconnect, screen restored |
-| M3 | Device pairing and Ed25519 auth | Unpaired client rejected; paired client connects |
+| M3 | TLS, device pairing and Ed25519 auth; lift the loopback-only restriction | Unpaired client rejected; paired client connects over TLS |
 | M4 | Android app: host list, terminal view, IME, extra keys | Usable shell on a phone |
 | M5 | Android foreground service, network-change reconnect, polish | Wi-Fi↔LTE switch keeps session usable |
 
 ## 13. Open Questions
 
-1. VT crate choice: `alacritty_terminal` (complete, heavier API) vs `vt100` (simple, less complete). Needs a spike in M1.
+1. ~~VT crate choice~~: `vt100` chosen in M1. Its `state_formatted()` gives a ready-made snapshot encoding. Revisit `alacritty_terminal` if rendering fidelity on Android is insufficient.
 2. Ed25519 support in Android Keystore varies by API level; fallback storage strategy needs confirmation on target min SDK.
 3. Minimum Android version (proposal: API 26 / Android 8.0).
+
+## 14. Implementation Status
+
+| Milestone | Status | Notes |
+|---|---|---|
+| M1 | Done | TLS moved to M3 so that certificate pinning and pairing land together. Until then the agent refuses to bind non-loopback addresses; use an SSH tunnel (`ssh -L 7443:127.0.0.1:7443 host`). |
+| M2 | Done | `comlink-cli` attaches with auto-reconnect; detach with `Ctrl-]`. |
+| M3–M5 | Not started | |
+
+Deviations from the sections above, all in M1/M2:
+
+- Configuration is via command-line flags; `agent.toml` (§8) is not read yet.
+- Exited sessions are kept until `KillSession` or 24 h after exit.
+- Session IDs are sequential integers; they are not secrets.
