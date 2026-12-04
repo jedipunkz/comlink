@@ -188,6 +188,8 @@ The agent responds:
 1. **Incremental resume**: if `last_offset` is still in the ring buffer, send bytes `[last_offset, current)`. The client feeds them into its VT model. Lossless and cheap.
 2. **Snapshot resume**: if `last_offset` is too old, or the client has no state (fresh app start), send a `Snapshot` built from the server-side terminal model (screen, cursor, modes, up to 2,000 scrollback lines, and the offset it corresponds to). Then stream live output from that offset.
 
+The server-side model is a `vt100` parser without scrollback of its own. Rows that scroll off the main screen are handed to the agent (`on_scroll`) and kept as SGR-formatted text, which is what a snapshot sends. This avoids vt100 allocating a full-width row per scrolled line, and a snapshot only concatenates stored lines. Rows pushed off the alternate screen are not kept (as in xterm). Growing the screen height does not pull scrollback rows back onto the screen.
+
 Because the server keeps its own terminal model, a snapshot is always available, even if the client was gone for days.
 
 ### 5.3 Acknowledgement and flow control

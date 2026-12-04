@@ -1,11 +1,48 @@
 //! Server-side terminal model used to build snapshots (DESIGN.md §5.2).
 
+use std::collections::VecDeque;
 use std::num::NonZeroU16;
 
 use comlink_proto::Snapshot;
+use vt100::capture::{BasicFormattedCaptureState, RowContents};
+use vt100::{Callbacks, Screen};
 
+/// Server-side terminal model.
+///
+/// The vt100 parser runs without scrollback of its own: with scrollback it
+/// allocates a full-width row for every line that scrolls off, which
+/// limited output to about 12.5 MiB/s at 200 columns (#20). Instead,
+/// [`Scrollback`] receives each row as it leaves the screen and keeps it as
+/// formatted text, which is what a snapshot sends anyway.
 pub struct TermModel {
-    parser: vt100::Parser,
+    parser: vt100::Parser<Scrollback>,
+}
+
+/// Rows that scrolled off the main screen, oldest first, each as SGR
+/// sequences and text starting from default attributes.
+struct Scrollback {
+    lines: VecDeque<String>,
+    capacity: usize,
+}
+
+impl Callbacks for Scrollback {
+    fn on_scroll(&mut self, contents: RowContents<'_>, alternate_screen: bool) {
+        // The alternate screen has no scrollback (as in xterm).
+        if alternate_screen || self.capacity == 0 {
+            return;
+        }
+        let mut line = if self.lines.len() >= self.capacity {
+            let mut old = self.lines.pop_front().unwrap_or_default();
+            old.clear();
+            old
+        } else {
+            String::new()
+        };
+        let mut state = BasicFormattedCaptureState::new();
+        // Writing to a String cannot fail.
+        let _ = contents.write_formatted_basic(&mut line, &mut state);
+        self.lines.push_back(line);
+    }
 }
 
 fn nz(v: u16) -> NonZeroU16 {
@@ -14,8 +51,12 @@ fn nz(v: u16) -> NonZeroU16 {
 
 impl TermModel {
     pub fn new(cols: u16, rows: u16, scrollback_lines: usize) -> Self {
+        let sink = Scrollback {
+            lines: VecDeque::new(),
+            capacity: scrollback_lines,
+        };
         Self {
-            parser: vt100::Parser::new(nz(rows), nz(cols), scrollback_lines),
+            parser: vt100::Parser::new_with_callbacks(nz(rows), nz(cols), 0, sink),
         }
     }
 
@@ -33,7 +74,7 @@ impl TermModel {
     }
 
     #[cfg(test)]
-    pub fn screen(&self) -> &vt100::Screen {
+    pub fn screen(&self) -> &Screen {
         self.parser.screen()
     }
 
@@ -52,42 +93,32 @@ impl TermModel {
     /// screen contents underneath it are not transferred.
     pub fn snapshot(&mut self, offset: u64) -> Snapshot {
         let (cols, rows) = self.size();
-        let mut out = String::from("\x1bc");
-
-        let screen = self.parser.screen_mut();
-        let prev_view = screen.scrollback();
-        screen.set_scrollback(usize::MAX);
-        let total = screen.scrollback();
-        let mut lines = 0usize;
-        let mut view = total;
-        while view > 0 {
-            screen.set_scrollback(view);
-            let take = view.min(rows as usize);
-            for line in screen.rows_formatted(0, cols).take(take) {
-                out.push_str(&line);
-                out.push_str("\x1b[m\r\n");
-                lines += 1;
-            }
-            view -= take;
+        let lines = &self.parser.callbacks().lines;
+        let screen: &Screen = self.parser.screen();
+        let state = screen.state_formatted();
+        let mut out = Vec::with_capacity(
+            lines.iter().map(|l| l.len() + 5).sum::<usize>() + rows as usize * 2 + state.len() + 16,
+        );
+        out.extend_from_slice(b"\x1bc");
+        for line in lines {
+            out.extend_from_slice(line.as_bytes());
+            out.extend_from_slice(b"\x1b[m\r\n");
         }
-        screen.set_scrollback(0);
-        if lines > 0 {
+        if !lines.is_empty() {
             for _ in 1..rows {
-                out.push_str("\r\n");
+                out.extend_from_slice(b"\r\n");
             }
         }
-
         if screen.alternate_screen() {
-            out.push_str("\x1b[?1049h");
+            out.extend_from_slice(b"\x1b[?1049h");
         }
-        out.push_str(&screen.state_formatted());
-        screen.set_scrollback(prev_view);
+        out.extend_from_slice(state.as_bytes());
 
         Snapshot {
             offset,
             cols,
             rows,
-            data: out.into_bytes(),
+            data: out,
         }
     }
 }
@@ -145,6 +176,46 @@ mod tests {
         assert_eq!(p.screen().contents(), t.screen().contents());
         let expected: Vec<String> = (0..6).map(|i| format!("line{i}")).collect();
         assert_eq!(scrollback_text(&mut p), expected);
+    }
+
+    #[test]
+    fn scrollback_keeps_the_newest_lines_with_attributes() {
+        let mut t = TermModel::new(10, 3, 4);
+        for i in 0..12 {
+            t.process(format!("\x1b[32mg{i}\x1b[m n\r\n").as_bytes());
+        }
+        let mut p = replay(&t.snapshot(0), 100);
+        // 10 lines left the 3-row screen (rows 10, 11 and the cursor row stay).
+        let expected: Vec<String> = (6..10).map(|i| format!("g{i} n")).collect();
+        assert_eq!(scrollback_text(&mut p), expected);
+        let screen = p.screen_mut();
+        screen.set_scrollback(4);
+        assert_eq!(screen.cell(0, 0).unwrap().fgcolor(), vt100::Color::Idx(2));
+        assert_eq!(screen.cell(0, 3).unwrap().fgcolor(), vt100::Color::Default);
+    }
+
+    #[test]
+    fn alternate_screen_output_stays_out_of_scrollback() {
+        let mut t = TermModel::new(10, 3, 100);
+        t.process(b"main\r\n");
+        t.process(b"\x1b[?1049h");
+        for i in 0..10 {
+            t.process(format!("alt{i}\r\n").as_bytes());
+        }
+        t.process(b"\x1b[?1049l");
+        let mut p = replay(&t.snapshot(0), 100);
+        assert!(scrollback_text(&mut p).is_empty());
+        assert!(p.screen().contents().starts_with("main"));
+    }
+
+    #[test]
+    fn shrinking_the_screen_moves_rows_to_scrollback() {
+        let mut t = TermModel::new(10, 4, 100);
+        t.process(b"a\r\nb\r\nc\r\nd");
+        t.resize(10, 2);
+        let mut p = replay(&t.snapshot(0), 100);
+        assert_eq!(scrollback_text(&mut p), vec!["a", "b"]);
+        assert_eq!(p.screen().contents(), "c\nd");
     }
 
     #[test]
