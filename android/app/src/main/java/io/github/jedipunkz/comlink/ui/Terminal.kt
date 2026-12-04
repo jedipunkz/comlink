@@ -62,6 +62,7 @@ fun TerminalScreen(app: ComlinkApp, hostId: String, sessionId: String, onBack: (
     var menu by remember { mutableStateOf(false) }
     val ctrl by view.ctrl.collectAsState()
     val alt by view.alt.collectAsState()
+    val ime by view.ime.collectAsState()
     val scope = rememberCoroutineScope()
     // The pane shown; null: the session's active pane (DESIGN.md §4.4).
     var paneId by remember { mutableStateOf<String?>(null) }
@@ -218,7 +219,7 @@ fun TerminalScreen(app: ComlinkApp, hostId: String, sessionId: String, onBack: (
                 )
             }
             AndroidView(factory = { view }, modifier = Modifier.weight(1f).fillMaxWidth())
-            ExtraKeys(view, ctrl, alt)
+            ExtraKeys(view, ctrl, alt, ime)
         }
     }
 }
@@ -249,7 +250,7 @@ private fun PaneBar(session: SessionSummary, shown: String?, onSelect: (String) 
 
 /** The extra key row (DESIGN.md §4.4). Ctrl and Alt apply to the next key. */
 @Composable
-private fun ExtraKeys(view: TerminalView, ctrl: Boolean, alt: Boolean) {
+private fun ExtraKeys(view: TerminalView, ctrl: Boolean, alt: Boolean, ime: Boolean) {
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(4.dp)) {
         @Composable
         fun key(label: String, onClick: () -> Unit) =
@@ -263,6 +264,8 @@ private fun ExtraKeys(view: TerminalView, ctrl: Boolean, alt: Boolean) {
                 key(label, onClick)
             }
 
+        // Direct key input (A) or IME input for Japanese (あ).
+        toggle(if (ime) "あ" else "A", ime) { view.toggleIme() }
         key("Esc") { view.sendKey(Key.Escape) }
         toggle("Ctrl", ctrl) { view.toggleCtrl() }
         toggle("Alt", alt) { view.toggleAlt() }

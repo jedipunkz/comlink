@@ -58,7 +58,9 @@ object KeyEncoder {
             Key.F12 -> tilde(24)
             Key.Escape -> "$alt$ESC"
             Key.Tab -> if (mods.shift) "$ESC[Z" else "$alt\t"
-            Key.Enter -> "$alt\r"
+            // Ctrl/Shift+Enter in the kitty keyboard protocol's form (the
+            // agent answers its query), e.g. Claude Code's ctrl+enter.
+            Key.Enter -> if (mods.ctrl || mods.shift) "$ESC[13;${mods.param}u" else "$alt\r"
             Key.Backspace -> alt + if (mods.ctrl) "\b" else "\u007f"
         }
     }
@@ -74,8 +76,13 @@ object KeyEncoder {
         while (i < text.length) {
             val cp = text.codePointAt(i)
             i += Character.charCount(cp)
-            if (mods.alt) out.append(ESC)
             val c = if (cp == '\n'.code) '\r'.code else cp
+            // A soft keyboard's Enter can arrive as text.
+            if (c == '\r'.code && mods.ctrl) {
+                out.append(encodeKey(Key.Enter, mods, false))
+                continue
+            }
+            if (mods.alt) out.append(ESC)
             val ctrl = if (mods.ctrl) control(c) else null
             if (ctrl != null) out.append(ctrl) else out.appendCodePoint(c)
         }

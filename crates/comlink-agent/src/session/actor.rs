@@ -244,7 +244,7 @@ pub fn start(
             id: meta.id.clone(),
             pid: meta.pid,
             cmd: cmd_tx,
-            input,
+            input: input.clone(),
             status: Arc::clone(&status),
         }),
     };
@@ -260,6 +260,7 @@ pub fn start(
         kill: None,
         resume: None,
         dirty: true,
+        input,
     };
     tokio::spawn(actor.run(cmd_rx, events));
     handle
@@ -303,6 +304,8 @@ struct Actor {
     resume: Option<ResumeRequest>,
     /// Changed since the last save.
     dirty: bool,
+    /// The program's input, for answers to terminal queries.
+    input: InputSender,
 }
 
 impl Actor {
@@ -423,6 +426,12 @@ impl Actor {
                 if let Some(r) = self.core.take_resume() {
                     tracing::debug!(pane = %self.meta.id, pid = r.pid, "resume registration");
                     self.resume = (!r.command.is_empty()).then_some(r);
+                }
+                let replies = self.core.take_replies();
+                if !replies.is_empty()
+                    && let Err(e) = self.input.send(Bytes::from(replies))
+                {
+                    tracing::debug!(pane = %self.meta.id, error = %e, "terminal query not answered");
                 }
                 self.status.last_active.store(now_secs(), Ordering::Relaxed);
                 self.fan_out(offset, &bytes);

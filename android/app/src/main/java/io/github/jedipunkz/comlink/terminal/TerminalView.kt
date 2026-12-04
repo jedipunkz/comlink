@@ -43,6 +43,17 @@ class TerminalView(context: Context) : View(context) {
             requestFrame()
         }
 
+    /**
+     * Text input through the IME (Japanese and other composed input) instead
+     * of direct key input. Direct input is the default: keyboards then send
+     * each key at once, without predictions.
+     */
+    private val _ime = MutableStateFlow(false)
+    val ime: StateFlow<Boolean> = _ime
+
+    /** Text being composed in the IME, drawn at the cursor until committed. */
+    private var preedit = ""
+
     /** Sticky modifiers from the extra-keys row; cleared after one key. */
     private val _ctrl = MutableStateFlow(false)
     private val _alt = MutableStateFlow(false)
@@ -130,6 +141,13 @@ class TerminalView(context: Context) : View(context) {
         send(Paste.encode(text, frame?.bracketedPaste == true))
     }
 
+    fun toggleIme() {
+        _ime.value = !_ime.value
+        preedit = ""
+        context.getSystemService(InputMethodManager::class.java)?.restartInput(this)
+        invalidate()
+    }
+
     fun toggleCtrl() {
         _ctrl.value = !_ctrl.value
     }
@@ -163,9 +181,10 @@ class TerminalView(context: Context) : View(context) {
     override fun onCheckIsTextEditor(): Boolean = true
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
-        outAttrs.inputType = InputType.TYPE_CLASS_TEXT or
-            InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or
-            InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        // A password-like field keeps keyboards in direct mode, but most
+        // also refuse to switch to Japanese there.
+        outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or
+            if (_ime.value) 0 else InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or
             EditorInfo.IME_FLAG_NO_FULLSCREEN or
             EditorInfo.IME_ACTION_NONE
@@ -189,6 +208,13 @@ class TerminalView(context: Context) : View(context) {
             return true
         }
 
+        override fun setComposingText(text: CharSequence, newCursorPosition: Int): Boolean {
+            super.setComposingText(text, newCursorPosition)
+            preedit = text.toString()
+            invalidate()
+            return true
+        }
+
         override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
             val e = editable
             if (e != null && getComposingSpanStart(e) >= 0) {
@@ -207,6 +233,10 @@ class TerminalView(context: Context) : View(context) {
         private fun flush() {
             val e = editable ?: return
             if (getComposingSpanStart(e) >= 0) return
+            if (preedit.isNotEmpty()) {
+                preedit = ""
+                invalidate()
+            }
             val text = e.toString()
             e.clear()
             sendText(text)
@@ -261,6 +291,13 @@ class TerminalView(context: Context) : View(context) {
     private val gestures = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onSingleTapUp(e: MotionEvent): Boolean {
             showKeyboard()
+            return true
+        }
+
+        // Right arrow: accepts a shell's suggestion (fish shows it in grey).
+        // Sticky modifiers are left for the next key.
+        override fun onDoubleTap(e: MotionEvent): Boolean {
+            send(KeyEncoder.key(Key.Right, applicationCursor = frame?.applicationCursor == true))
             return true
         }
 
@@ -330,6 +367,8 @@ class TerminalView(context: Context) : View(context) {
             for (span in spans) drawSpan(canvas, span, top)
         }
         drawCursor(canvas)
+        // Also while the program hides the cursor (as Claude Code does).
+        frame?.let { drawPreedit(canvas, it.cursorCol.toInt() * cellW, it.cursorRow.toInt() * cellH) }
     }
 
     private fun color(c: TermColor, default: Int, bold: Boolean): Int = when (c) {
@@ -388,6 +427,17 @@ class TerminalView(context: Context) : View(context) {
         canvas.drawRect(x, y, x + cellW, y + cellH, fill)
         fill.style = Paint.Style.FILL
         fill.alpha = 0xFF
+    }
+
+    /** Text being composed, over the screen at the cursor, underlined. */
+    private fun drawPreedit(canvas: Canvas, x: Float, y: Float) {
+        if (preedit.isEmpty()) return
+        val w = paint.measureText(preedit)
+        fill.color = Palette.DEFAULT_BG
+        canvas.drawRect(x, y, x + w, y + cellH, fill)
+        paint.color = Palette.DEFAULT_FG
+        canvas.drawText(preedit, x, y + ascent, paint)
+        canvas.drawLine(x, y + cellH - 1, x + w, y + cellH - 1, paint)
     }
 
     private companion object {

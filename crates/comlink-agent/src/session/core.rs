@@ -86,6 +86,8 @@ impl PaneCore {
         let mut term = TermModel::new(cols.max(1), rows.max(1), snapshot_lines, init.token);
         if let Some(screen) = init.screen {
             term.process(&screen);
+            // Queries in a replayed screen were answered by the old PTY.
+            term.take_replies();
         }
         Self {
             ring: RingBuffer::starting_at(scrollback_bytes, init.base),
@@ -103,6 +105,11 @@ impl PaneCore {
     /// call.
     pub fn take_resume(&mut self) -> Option<ResumeRequest> {
         self.term.take_resume()
+    }
+
+    /// Answers to terminal queries in the output since the previous call.
+    pub fn take_replies(&mut self) -> Vec<u8> {
+        self.term.take_replies()
     }
 
     /// Offset one past the newest byte.
