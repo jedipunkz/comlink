@@ -1,6 +1,5 @@
 package io.github.jedipunkz.comlink.ui
 
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -16,15 +15,19 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.MaterialShapes
+import androidx.compose.material3.MediumFlexibleTopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.toShape
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -67,7 +70,7 @@ fun LinkStatus(state: LinkState?, onRetry: () -> Unit) {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun SessionsScreen(app: ComlinkApp, hostId: String, onOpen: (String) -> Unit, onBack: () -> Unit) {
     var retry by remember { mutableStateOf(0) }
@@ -77,6 +80,8 @@ fun SessionsScreen(app: ComlinkApp, hostId: String, onOpen: (String) -> Unit, on
     var sessions by remember { mutableStateOf<List<SessionSummary>>(emptyList()) }
     var error by remember { mutableStateOf<String?>(null) }
     var killing by remember { mutableStateOf<SessionSummary?>(null) }
+    val scroll = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    val badge = MaterialShapes.Clover4Leaf.toShape()
 
     suspend fun refresh() {
         val client = conn?.ffi ?: return
@@ -92,9 +97,12 @@ fun SessionsScreen(app: ComlinkApp, hostId: String, onOpen: (String) -> Unit, on
     }
 
     Scaffold(
+        modifier = Modifier.nestedScroll(scroll.nestedScrollConnection),
         topBar = {
-            TopAppBar(
+            MediumFlexibleTopAppBar(
                 title = { Text(host?.title ?: "Unknown host") },
+                subtitle = host?.let { { Text("${it.user}@${it.hostname}") } },
+                scrollBehavior = scroll,
                 navigationIcon = {
                     IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
                 },
@@ -133,24 +141,21 @@ fun SessionsScreen(app: ComlinkApp, hostId: String, onOpen: (String) -> Unit, on
             }
             LazyColumn {
                 items(sessions, key = { it.id }) { s ->
-                    ListItem(
-                        headlineContent = { Text(s.name ?: "Session ${s.id}") },
-                        supportingContent = {
-                            Text(
-                                buildString {
-                                    append("${s.cols}×${s.rows}")
-                                    val panes = s.windows.sumOf { it.panes.size }
-                                    if (panes > 1) append(" · ${s.windows.size} windows, $panes panes")
-                                    if (s.attachedClients > 0u) append(" · ${s.attachedClients} attached")
-                                    if (s.exited) append(" · exited ${s.exitCode ?: ""}")
-                                },
-                            )
+                    ListCard(
+                        badge = badge,
+                        headline = s.name ?: "Session ${s.id}",
+                        supporting = buildString {
+                            append("${s.cols}×${s.rows}")
+                            val panes = s.windows.sumOf { it.panes.size }
+                            if (panes > 1) append(" · ${s.windows.size} windows, $panes panes")
+                            if (s.attachedClients > 0u) append(" · ${s.attachedClients} attached")
+                            if (s.exited) append(" · exited ${s.exitCode ?: ""}")
                         },
-                        trailingContent = {
-                            IconButton(onClick = { killing = s }) { Icon(Icons.Filled.Close, "Kill") }
-                        },
-                        modifier = Modifier.clickable(enabled = !s.exited) { onOpen(s.id) },
-                    )
+                        onClick = { onOpen(s.id) },
+                        enabled = !s.exited,
+                    ) {
+                        IconButton(onClick = { killing = s }) { Icon(Icons.Filled.Close, "Kill") }
+                    }
                 }
             }
         }

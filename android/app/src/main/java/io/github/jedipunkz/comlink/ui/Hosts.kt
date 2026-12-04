@@ -1,6 +1,5 @@
 package io.github.jedipunkz.comlink.ui
 
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
@@ -20,10 +19,15 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.LargeFlexibleTopAppBar
+import androidx.compose.material3.MaterialShapes
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.toShape
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
@@ -51,7 +55,7 @@ import io.github.jedipunkz.comlink.data.NO_KEY
 import io.github.jedipunkz.comlink.data.Sealer
 import java.util.UUID
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun HostListScreen(
     app: ComlinkApp,
@@ -60,13 +64,17 @@ fun HostListScreen(
     onDeviceKey: () -> Unit,
 ) {
     val hosts by app.hosts.hosts.collectAsState()
+    val scroll = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    val badge = MaterialShapes.Cookie9Sided.toShape()
     Scaffold(
+        modifier = Modifier.nestedScroll(scroll.nestedScrollConnection),
         topBar = {
-            TopAppBar(
+            LargeFlexibleTopAppBar(
                 title = { Text("Hosts") },
                 actions = {
                     IconButton(onClick = onDeviceKey) { Icon(Icons.Filled.Lock, "Keys") }
                 },
+                scrollBehavior = scroll,
             )
         },
         floatingActionButton = {
@@ -83,14 +91,14 @@ fun HostListScreen(
         }
         LazyColumn(Modifier.padding(padding).fillMaxSize()) {
             items(hosts, key = { it.id }) { host ->
-                ListItem(
-                    headlineContent = { Text(host.title) },
-                    supportingContent = { Text("${host.user}@${host.hostname}:${host.port}") },
-                    trailingContent = {
-                        IconButton(onClick = { onEdit(host.id) }) { Icon(Icons.Filled.Edit, "Edit") }
-                    },
-                    modifier = Modifier.clickable { onOpen(host.id) },
-                )
+                ListCard(
+                    badge = badge,
+                    headline = host.title,
+                    supporting = "${host.user}@${host.hostname}:${host.port}",
+                    onClick = { onOpen(host.id) },
+                ) {
+                    IconButton(onClick = { onEdit(host.id) }) { Icon(Icons.Filled.Edit, "Edit") }
+                }
             }
         }
     }
