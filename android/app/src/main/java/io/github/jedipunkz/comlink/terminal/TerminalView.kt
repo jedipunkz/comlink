@@ -19,6 +19,7 @@ import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 import kotlin.math.max
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -319,13 +320,34 @@ class TerminalView(context: Context) : View(context) {
             val s = session ?: return false
             scrollAccum -= dy
             val lines = (scrollAccum / cellH).toInt()
-            if (lines != 0) {
-                scrollAccum -= lines * cellH
-                val now = (frame?.viewOffset ?: 0u).toInt()
+            if (lines == 0) return true
+            scrollAccum -= lines * cellH
+            val f = frame
+            if (f != null && (f.mouseReporting || f.alternateScreen)) {
+                scrollProgram(f, lines > 0, abs(lines), e2)
+            } else {
+                val now = (f?.viewOffset ?: 0u).toInt()
                 s.scrollTo(max(0, now + lines).toUInt())
                 requestFrame()
             }
             return true
+        }
+
+        /**
+         * The program scrolls by itself (Claude Code, less, vim, tmux): the
+         * alternate screen has no scrollback. Wheel events if it asked for
+         * mouse events, otherwise arrow keys (xterm's alternate scroll).
+         * Sticky modifiers are left for the next key.
+         */
+        private fun scrollProgram(f: Frame, up: Boolean, steps: Int, at: MotionEvent) {
+            val bytes = if (f.mouseReporting) {
+                val col = (at.x / cellW).toInt().coerceIn(0, cols - 1)
+                val row = (at.y / cellH).toInt().coerceIn(0, rows - 1)
+                Wheel.encode(up, col, row, f.mouseSgr)
+            } else {
+                KeyEncoder.key(if (up) Key.Up else Key.Down, applicationCursor = f.applicationCursor)
+            }
+            repeat(steps) { send(bytes) }
         }
     })
 

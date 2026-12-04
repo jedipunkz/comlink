@@ -61,3 +61,13 @@ class PaletteTest {
         assertEquals(0xFFCD0000.toInt(), Palette.indexed(1))
     }
 }
+
+class WheelTest {
+    @Test
+    fun sgrAndX10Forms() {
+        assertEquals("\u001b[<64;3;5M", String(Wheel.encode(up = true, col = 2, row = 4, sgr = true), Charsets.UTF_8))
+        assertEquals("\u001b[<65;1;1M", String(Wheel.encode(up = false, col = 0, row = 0, sgr = true), Charsets.UTF_8))
+        val x10 = Wheel.encode(up = true, col = 2, row = 300, sgr = false)
+        assertEquals(listOf(0x1b, '['.code, 'M'.code, 96, 35, 255), x10.map { it.toInt() and 0xFF })
+    }
+}
