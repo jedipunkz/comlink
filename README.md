@@ -30,7 +30,9 @@ cargo test --workspace -- --include-ignored # also SSH tests; needs sshd + ssh-k
 1. Install `comlink-agent` somewhere in the `PATH` that non-interactive SSH sessions see (e.g. `/usr/local/bin`), or pass the full path with `--agent-command` on the client.
 2. Make sure your client's public key is in `~/.ssh/authorized_keys`.
 
-Nothing else: the first client connection runs `comlink-agent bridge` over SSH, which starts `comlink-agent daemon` if needed. The daemon listens only on a Unix socket in `$XDG_RUNTIME_DIR/comlink/` (fallback `~/.local/state/comlink/run/`, mode 0700). Daemon log: `daemon.log` in that directory.
+Nothing else: the first client connection runs `comlink-agent bridge` over SSH, which starts `comlink-agent daemon` if needed. The daemon listens only on a Unix socket in `~/.local/state/comlink/run/` (mode 0700; `/tmp/comlink-<uid>/` if the home path is too long for a socket). Daemon log: `daemon.log` in that directory.
+
+On systemd hosts where logind kills user processes at logout (`KillUserProcesses=yes`), enable lingering so sessions survive logging out: `loginctl enable-linger`.
 
 To run the daemon yourself (e.g. under systemd): `comlink-agent daemon --help`.
 

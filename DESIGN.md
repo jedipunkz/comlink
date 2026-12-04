@@ -105,7 +105,11 @@ One binary with three roles. Runs as a normal user; never requires root.
 | `comlink-agent holder` | One per session, lives as long as the session | Owns the PTY master, child process, ring buffer and VT model (§5.6). Started by the daemon. |
 | `comlink-agent bridge` | One per client connection | Started by sshd through the SSH exec channel. Connects stdin/stdout to the daemon's Unix socket. Starts the daemon if it is not running. |
 
-Runtime directory: `$XDG_RUNTIME_DIR/comlink/` if set, else `~/.local/state/comlink/run/`. Mode `0700`.
+Runtime directory: `~/.local/state/comlink/run/` (`/tmp/comlink-<uid>/` if that socket path would exceed the Unix socket limit). Mode `0700`, owned by the user; checked before use.
+
+- Not `$XDG_RUNTIME_DIR`: logind deletes it when the user's last login session ends, and it is unset in some contexts (`UsePAM no`, cron, `su`). A daemon and a bridge that disagree on the directory, or a directory that vanishes, lead to a second daemon and unreachable sessions.
+- The daemon checks every 10 s that its socket and lock file are still the files it created (device and inode). If they were removed, it re-creates them. If another daemon has taken the directory over, it logs an error and keeps running, so its sessions are not killed.
+- On systemd hosts with `KillUserProcesses=yes`, logind kills all user processes at logout, including the daemon. Run `loginctl enable-linger` to keep sessions across logouts.
 
 ```
 <runtime>/daemon.sock          # daemon client socket
@@ -493,7 +497,7 @@ snapshot_scrollback_lines = 2000
 max_sessions = 32
 idle_timeout = "0"             # 0 = never
 resize_policy = "latest"       # latest | smallest
-runtime_dir = ""               # default: $XDG_RUNTIME_DIR/comlink
+runtime_dir = ""               # default: ~/.local/state/comlink/run
 
 [activity]
 waiting_heuristic = true       # §8.2 item 5

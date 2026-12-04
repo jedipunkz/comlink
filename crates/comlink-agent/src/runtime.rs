@@ -6,12 +6,22 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
-use comlink_proto::paths::{DAEMON_LOCK, DAEMON_SOCKET, default_runtime_dir};
+use comlink_proto::paths::{DAEMON_LOCK, DAEMON_SOCKET, MAX_SOCKET_PATH, default_runtime_dir};
 use nix::fcntl::{Flock, FlockArg};
 use nix::unistd::Uid;
+use tokio::net::UnixListener;
 
-/// Unix socket paths are limited to ~108 bytes on Linux.
-const MAX_SOCKET_PATH: usize = 100;
+/// Identity of a file: `(device, inode)`.
+pub type FileId = (u64, u64);
+
+fn file_id(meta: &fs::Metadata) -> FileId {
+    (meta.dev(), meta.ino())
+}
+
+/// Identity of the file now at `path`, without following symlinks.
+pub fn path_id(path: &Path) -> Option<FileId> {
+    fs::symlink_metadata(path).ok().map(|m| file_id(&m))
+}
 
 #[derive(Debug, Clone)]
 pub struct RuntimeDir {
@@ -20,11 +30,9 @@ pub struct RuntimeDir {
 
 impl RuntimeDir {
     pub fn resolve(explicit: Option<PathBuf>) -> anyhow::Result<Self> {
-        let root = match explicit {
-            Some(p) => p,
-            None => default_runtime_dir()
-                .context("cannot determine runtime directory: set XDG_RUNTIME_DIR or HOME")?,
-        };
+        let root = explicit.unwrap_or_else(|| {
+            default_runtime_dir(std::env::var_os("HOME").as_deref(), Uid::current().as_raw())
+        });
         Ok(Self { root })
     }
 
@@ -97,13 +105,46 @@ impl RuntimeDir {
         lock.set_len(0)?;
         writeln!(&mut *lock, "{}", std::process::id())?;
         lock.flush()?;
-        Ok(DaemonLock { _lock: lock })
+        Ok(DaemonLock {
+            path: self.lock_path(),
+            lock,
+        })
+    }
+
+    /// Bind the daemon socket, replacing a stale one. Call only while
+    /// holding the lock. Returns the listener and the socket file's identity.
+    pub fn bind(&self) -> anyhow::Result<(UnixListener, FileId)> {
+        let sock = self.socket_path();
+        // We hold the lock, so an existing socket is stale.
+        match fs::remove_file(&sock) {
+            Ok(()) => tracing::info!(path = %sock.display(), "removed stale socket"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("remove {}", sock.display())),
+        }
+        let listener =
+            UnixListener::bind(&sock).with_context(|| format!("bind {}", sock.display()))?;
+        fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))?;
+        let id = path_id(&sock).with_context(|| format!("stat {}", sock.display()))?;
+        Ok((listener, id))
     }
 }
 
 /// Held for the daemon's lifetime.
 pub struct DaemonLock {
-    _lock: Flock<File>,
+    path: PathBuf,
+    lock: Flock<File>,
+}
+
+impl DaemonLock {
+    /// Whether the lock file at its path is still the file we hold locked.
+    /// `false` once it was deleted or replaced (e.g. by a cleaner), after
+    /// which another daemon could lock a new file there.
+    pub fn is_current(&self) -> bool {
+        match self.lock.metadata() {
+            Ok(held) => path_id(&self.path) == Some(file_id(&held)),
+            Err(_) => false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -131,5 +172,20 @@ mod tests {
         assert!(rt.lock().is_err());
         let pid = fs::read_to_string(rt.lock_path()).unwrap();
         assert_eq!(pid.trim(), std::process::id().to_string());
+    }
+
+    #[test]
+    fn lock_notices_removed_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = RuntimeDir::resolve(Some(tmp.path().join("rt"))).unwrap();
+        rt.ensure().unwrap();
+        let lock = rt.lock().unwrap();
+        assert!(lock.is_current());
+        fs::remove_file(rt.lock_path()).unwrap();
+        assert!(!lock.is_current());
+        // A new lock file can be taken: that is what the daemon prevents by
+        // re-locking as soon as it notices.
+        let again = rt.lock().unwrap();
+        assert!(again.is_current());
     }
 }
