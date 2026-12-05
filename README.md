@@ -33,17 +33,30 @@ comlink is two programs: a 🦀 **Rust agent** on your server and a 📱 **Andro
 
 ### 🏗️ How it fits together
 
-```
- 📱 Android app                          🖥️ Your server
-+---------------------+                +--------------------------------------+
-| Kotlin + Compose UI |      SSH       | sshd                                 |
-|        │ JNI        | -------------> |  └─ comlink-agent bridge (per conn.) |
-| 🦀 Rust core        |                |        │ Unix socket                 |
-| (SSH, protocol, VT) |                |        ▼                             |
-+---------------------+                |  🦀 comlink-agent daemon             |
-                                       |     ├─ session → window → pane (PTY) |
- 💻 comlink-cli (same Rust core)       |     └─ saved state (restored on boot)|
-                                       +--------------------------------------+
+```mermaid
+flowchart LR
+  subgraph phone["📱 Android app"]
+    ui["Kotlin + Compose UI"]
+    core["🦀 Rust core<br/>SSH · protocol · VT"]
+    ui -- "JNI (UniFFI)" --> core
+  end
+
+  cli["💻 comlink-cli<br/>same Rust core"]
+
+  subgraph server["🖥️ Your server"]
+    sshd["sshd"]
+    bridge["comlink-agent bridge<br/>one per connection"]
+    daemon["🦀 comlink-agent daemon"]
+    panes["session → window → pane<br/>each pane is a PTY"]
+    saved[("💾 saved state<br/>restored on restart")]
+    sshd --> bridge
+    bridge -- "Unix socket" --> daemon
+    daemon --> panes
+    daemon --> saved
+  end
+
+  core -- "SSH" --> sshd
+  cli -- "SSH" --> sshd
 ```
 
 | Crate / directory | Role |
