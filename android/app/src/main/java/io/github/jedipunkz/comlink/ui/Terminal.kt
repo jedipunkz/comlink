@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -44,9 +45,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -177,12 +180,26 @@ fun TerminalScreen(
             topBar = {
                 TopAppBar(
                     title = {
-                        Text(
-                            host?.title ?: "",
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            style = MaterialTheme.typography.titleSmall,
-                        )
+                        // Host name at most a third of the screen; the pane
+                        // tabs take the rest of the bar and scroll.
+                        val maxTitle = LocalConfiguration.current.screenWidthDp.dp / 3
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                host?.title ?: "",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.titleSmall,
+                                modifier = Modifier.widthIn(max = maxTitle),
+                            )
+                            summary?.let { s ->
+                                PaneBar(s, shown, Modifier.weight(1f, fill = false).padding(start = 8.dp)) { pane ->
+                                    if (pane != shown) {
+                                        paneId = pane
+                                        act { it.selectPane(pane); null }
+                                    }
+                                }
+                            }
+                        }
                     },
                     navigationIcon = {
                         IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
@@ -246,14 +263,6 @@ fun TerminalScreen(
                 LinkStatus(link) {
                     host?.let { app.connections.close(it.id) }
                 }
-                summary?.let { s ->
-                    PaneBar(s, shown) { pane ->
-                        if (pane != shown) {
-                            paneId = pane
-                            act { it.selectPane(pane); null }
-                        }
-                    }
-                }
                 status?.takeIf { link is LinkState.Connected || ended }?.let {
                     Text(
                         it,
@@ -297,12 +306,18 @@ private fun BlackChrome(content: @Composable () -> Unit) {
 /**
  * The session's panes, grouped by window; one is shown at a time
  * (DESIGN.md §4.4). Labels: window name or number, then pane number.
+ * Shown in the app bar, right of the host name.
  */
 @Composable
-private fun PaneBar(session: SessionSummary, shown: String?, onSelect: (String) -> Unit) {
+private fun PaneBar(
+    session: SessionSummary,
+    shown: String?,
+    modifier: Modifier = Modifier,
+    onSelect: (String) -> Unit,
+) {
     val many = session.windows.size > 1 || session.windows.any { it.panes.size > 1 }
     if (!many) return
-    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp)) {
+    Row(modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
         session.windows.forEachIndexed { w, window ->
             val windowLabel = window.name ?: "${w + 1}"
             window.panes.forEachIndexed { p, pane ->
