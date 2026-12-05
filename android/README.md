@@ -6,7 +6,8 @@ generates the Kotlin bindings.
 
 ## Install
 
-Every push to `main` that passes CI publishes a signed APK as the
+Every push to `main` that changes the app (`crates/`, `Cargo.*` or `android/`)
+and passes the Android workflow publishes a signed APK as the
 `android-latest` prerelease. On the phone, open
 
 https://github.com/jedipunkz/comlink/releases/download/android-latest/comlink.apk
