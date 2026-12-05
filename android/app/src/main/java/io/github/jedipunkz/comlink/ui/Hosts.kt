@@ -30,7 +30,6 @@ import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.Scaffold
@@ -152,16 +151,16 @@ fun HostEditScreen(
             Modifier.padding(padding).verticalScroll(rememberScrollState()).padding(16.dp).fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            OutlinedTextField(label, { label = it }, label = { Text("Name (optional)") }, singleLine = true,
+            CompactTextField(label, { label = it }, label = "Name (optional)", singleLine = true,
                 modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(hostname, { hostname = it.trim() }, label = { Text("Hostname") }, singleLine = true,
+            CompactTextField(hostname, { hostname = it.trim() }, label = "Hostname", singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri), modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(port, { port = it.filter(Char::isDigit).take(5) }, label = { Text("SSH port") },
+            CompactTextField(port, { port = it.filter(Char::isDigit).take(5) }, label = "SSH port",
                 singleLine = true, isError = portNumber == null,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(user, { user = it.trim() }, label = { Text("User") }, singleLine = true,
+            CompactTextField(user, { user = it.trim() }, label = "User", singleLine = true,
                 modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(agent, { agent = it }, label = { Text("Agent command") }, singleLine = true,
+            CompactTextField(agent, { agent = it }, label = "Agent command", singleLine = true,
                 modifier = Modifier.fillMaxWidth())
 
             Text("Key (tried first)")
@@ -177,9 +176,9 @@ fun HostEditScreen(
                 }
             }
             OutlinedButton(onClick = onAddKey, modifier = Modifier.fillMaxWidth()) { Text("Add a private key") }
-            OutlinedTextField(
+            CompactTextField(
                 password, { password = it },
-                label = { Text(if (savedPassword != null) "New password (empty: keep saved)" else "Password (optional)") },
+                label = if (savedPassword != null) "New password (empty: keep saved)" else "Password (optional)",
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),

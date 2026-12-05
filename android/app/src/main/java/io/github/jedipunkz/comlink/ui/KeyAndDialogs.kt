@@ -20,7 +20,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -179,18 +178,18 @@ fun KeyAddScreen(app: ComlinkApp, onBack: () -> Unit, onImported: (String) -> Un
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text("Paste an OpenSSH or PEM private key. A passphrase is needed only once, to decrypt it; the key is then stored encrypted with a key held in Android Keystore.")
-            OutlinedTextField(name, { name = it }, label = { Text("Name (optional)") }, singleLine = true,
+            CompactTextField(name, { name = it }, label = "Name (optional)", singleLine = true,
                 modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(
+            CompactTextField(
                 text, { text = it },
-                label = { Text("-----BEGIN OPENSSH PRIVATE KEY-----") },
+                label = "-----BEGIN OPENSSH PRIVATE KEY-----",
                 minLines = 6,
                 textStyle = androidx.compose.ui.text.TextStyle(fontFamily = FontFamily.Monospace),
                 modifier = Modifier.fillMaxWidth(),
             )
-            OutlinedTextField(
+            CompactTextField(
                 passphrase, { passphrase = it },
-                label = { Text("Passphrase (if the key has one)") },
+                label = "Passphrase (if the key has one)",
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),

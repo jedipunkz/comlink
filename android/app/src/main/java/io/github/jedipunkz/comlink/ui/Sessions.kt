@@ -27,7 +27,6 @@ import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -178,9 +177,9 @@ fun SessionsScreen(app: ComlinkApp, hostId: String, onOpen: (String) -> Unit, on
             onDismissRequest = { renaming = null },
             title = { Text("Rename session") },
             text = {
-                OutlinedTextField(
+                CompactTextField(
                     name, { name = it.take(MAX_SESSION_NAME) },
-                    label = { Text("Name (empty: none)") },
+                    label = "Name (empty: none)",
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
