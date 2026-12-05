@@ -351,6 +351,7 @@ Request bodies → successful reply:
 | `Detach` | `ch` | `Detached` |
 | `KillPane` | `pane_id` | `PaneKilled` (after the pane has exited; removes it) |
 | `KillSession` | `session_id` | `SessionKilled` (after all panes have exited) |
+| `RenameSession` | `session_id`, `name` | `SessionRenamed` (session after the change); only with the `rename_session` feature. The name is stored without control characters, trimmed, at most 64 characters; blank removes it |
 | `WatchActivity` | `enabled` | (M5, feature `activity`) |
 
 `SessionInfo`: `id`, `name?`, `created_at`, `last_active`, `cols`/`rows` and `attached_clients` (of the active pane, and summed over panes), `exited?` (set when all panes exited; exit code of the last pane to exit), `windows`, `panes`, `active_window`.
@@ -374,7 +375,7 @@ Agent → Client:
 | `Pong` | `nonce` | Liveness |
 | `Error` | `ErrorBody` | Connection-level error (handshake, undecodable message) |
 
-Capabilities: `Hello.features` lists optional message families the client understands; `HelloAck.features` is the subset the agent enables. The agent sends messages of a family only when it is enabled, so new families do not break older clients (postcard cannot skip unknown enum variants). `HelloAck.limits` announces `max_frame` (16 MiB), `max_input` (64 KiB per `Input`) and `input_budget` (1 MiB, §4.2). Clients split larger input. A protocol version mismatch is refused with `VersionMismatch`. The agent and client are released together; after upgrading the agent, restart a running daemon.
+Capabilities: `Hello.features` lists optional message families the client understands; `HelloAck.features` is the subset the agent enables. The agent sends messages of a family only when it is enabled, so new families do not break older clients (postcard cannot skip unknown enum variants). The same holds the other way: a client sends a request that needs a feature (`rename_session`) only when the agent enabled it, and otherwise reports that the agent must be updated. `HelloAck.limits` announces `max_frame` (16 MiB), `max_input` (64 KiB per `Input`) and `input_budget` (1 MiB, §4.2). Clients split larger input. A protocol version mismatch is refused with `VersionMismatch`. The agent and client are released together; after upgrading the agent, restart a running daemon.
 
 Snapshot encoding: `data` is a stream of terminal escape sequences that, written to a freshly reset terminal of `cols` x `rows`, reproduces scrollback, screen, cursor and input modes (full reset, scrollback lines, alternate-screen switch if active, then `vt100::Screen::state_formatted()`). The CLI writes it straight to the local terminal; the app feeds it into its VT model. Limitation: while the alternate screen is active, the main screen underneath is not transferred. A `Snapshot` may arrive mid-stream (flow-control resync, §5.3); clients must handle it at any time.
 

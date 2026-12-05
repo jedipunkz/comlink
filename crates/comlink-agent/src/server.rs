@@ -6,8 +6,8 @@ use std::sync::Arc;
 use bytes::{Bytes, BytesMut};
 use comlink_proto::frame::{MAX_FRAME, encode_frame, read_frame};
 use comlink_proto::{
-    ChannelId, ClientMsg, ErrorBody, ErrorCode, Limits, PROTOCOL_VERSION, Reply, Request,
-    RequestId, ServerMsg, decode,
+    ChannelId, ClientMsg, ErrorBody, ErrorCode, FEATURE_RENAME_SESSION, Limits, PROTOCOL_VERSION,
+    Reply, Request, RequestId, ServerMsg, decode, normalize_name,
 };
 use nix::unistd::Uid;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
@@ -30,7 +30,7 @@ const OUT_QUEUE: usize = 1024;
 const IO_BUF: usize = 64 * 1024;
 /// Optional message families this agent implements (none yet; M5 adds
 /// "activity").
-const FEATURES: &[&str] = &[];
+const FEATURES: &[&str] = &[FEATURE_RENAME_SESSION];
 
 pub fn limits() -> Limits {
     Limits {
@@ -359,6 +359,18 @@ impl Connection {
                 .await
                 .map(|(session, pane_id)| Reply::PaneCreated { session, pane_id })
                 .map_err(manager_err),
+            Request::RenameSession { session_id, name } => {
+                match self
+                    .manager
+                    .rename_session(&session_id, normalize_name(name.as_deref()))
+                {
+                    Err(e) => Err(manager_err(e)),
+                    Ok(()) => match self.manager.session_info(&session_id).await {
+                        Some(session) => Ok(Reply::SessionRenamed { session }),
+                        None => Err(manager_err(ManagerError::SessionNotFound(session_id))),
+                    },
+                }
+            }
             Request::SelectPane { pane_id } => self
                 .manager
                 .select_pane(&pane_id)

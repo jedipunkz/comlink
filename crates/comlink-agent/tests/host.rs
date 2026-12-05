@@ -224,3 +224,40 @@ async fn pause_disconnects_until_resume_and_streams_catch_up() {
     assert_eq!(connections(&count), 2);
     assert_eq!(attached().await, 1);
 }
+
+#[tokio::test]
+async fn sessions_can_be_renamed() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = dir.path().join("rt");
+    let _reaper = DaemonReaper(rt.clone());
+    let (host, mut host_events) = HostClient::spawn(HostConfig {
+        endpoint: counting_endpoint(&rt, &dir.path().join("count")),
+        client_name: "test".into(),
+    });
+    connected(&mut host_events).await;
+    let id = host
+        .create_session(Some("old".into()), 80, 24, Some(vec!["/bin/sh".into()]))
+        .await
+        .unwrap()
+        .id;
+
+    // Stored normalized: control characters removed, trimmed.
+    let renamed = host
+        .rename_session(&id, Some("  new\x1b[31m name ".into()))
+        .await
+        .unwrap();
+    assert_eq!(renamed.name.as_deref(), Some("new[31m name"));
+    let list = host.list_sessions().await.unwrap();
+    let listed = list.iter().find(|s| s.id == id).unwrap();
+    assert_eq!(listed.name.as_deref(), Some("new[31m name"));
+
+    // Blank removes the name.
+    let cleared = host.rename_session(&id, Some("   ".into())).await.unwrap();
+    assert_eq!(cleared.name, None);
+
+    let err = host
+        .rename_session("no-such-session", Some("x".into()))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("SessionNotFound"), "{err}");
+}

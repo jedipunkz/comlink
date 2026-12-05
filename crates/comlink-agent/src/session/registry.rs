@@ -476,6 +476,20 @@ impl SessionManager {
         Ok(())
     }
 
+    /// Set (or with `None` remove) a session's name.
+    pub fn rename_session(&self, session: &str, name: Option<String>) -> Result<(), ManagerError> {
+        {
+            let mut inner = self.lock();
+            let s = inner
+                .sessions
+                .get_mut(session)
+                .ok_or_else(|| ManagerError::SessionNotFound(session.to_string()))?;
+            s.name = name;
+        }
+        self.save_layout();
+        Ok(())
+    }
+
     /// The pane to attach to: `pane`, or the session's active pane.
     pub fn pane(&self, session: &str, pane: Option<&str>) -> Result<PaneHandle, ManagerError> {
         let inner = self.lock();
