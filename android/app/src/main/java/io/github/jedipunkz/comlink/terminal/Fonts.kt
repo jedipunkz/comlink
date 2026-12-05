@@ -8,7 +8,7 @@ class FontFaces(val regular: Typeface, val bold: Typeface, val features: String?
 
 /**
  * Terminal fonts. The bundled ones are variable fonts under the SIL Open Font
- * License (`assets/fonts/*-OFL.txt`).
+ * License; the license texts are next to the fonts in `assets/fonts`.
  */
 enum class TerminalFont(val id: String, val label: String, private val asset: String?) {
     SYSTEM("system", "System monospace", null),
