@@ -3,6 +3,7 @@ package io.github.jedipunkz.comlink.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.os.Build
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,16 +14,19 @@ import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
@@ -126,6 +130,25 @@ fun TerminalScreen(
         }
     }
 
+    /** Kill a pane; if it was shown, show the session's active pane, or leave when none is left. */
+    fun closePane(pane: String) {
+        scope.launch {
+            val wasShown = pane == shown
+            try {
+                conn?.ffi?.killPane(pane)
+            } catch (e: Exception) {
+                status = e.message
+            }
+            refresh()
+            val s = summary
+            if (s == null) {
+                onBack()
+                return@launch
+            }
+            if (wasShown) paneId = s.activePane
+        }
+    }
+
     LaunchedEffect(conn, link is LinkState.Connected) {
         if (link is LinkState.Connected) refresh()
     }
@@ -192,7 +215,12 @@ fun TerminalScreen(
                                 modifier = Modifier.widthIn(max = maxTitle),
                             )
                             summary?.let { s ->
-                                PaneBar(s, shown, Modifier.weight(1f, fill = false).padding(start = 8.dp)) { pane ->
+                                PaneBar(
+                                    s,
+                                    shown,
+                                    Modifier.weight(1f, fill = false).padding(start = 8.dp),
+                                    onClose = ::closePane,
+                                ) { pane ->
                                     if (pane != shown) {
                                         paneId = pane
                                         act { it.selectPane(pane); null }
@@ -236,20 +264,7 @@ fun TerminalScreen(
                                 })
                                 DropdownMenuItem(text = { Text("Close pane") }, onClick = {
                                     menu = false
-                                    scope.launch {
-                                        try {
-                                            conn?.ffi?.killPane(pane)
-                                        } catch (e: Exception) {
-                                            status = e.message
-                                        }
-                                        refresh()
-                                        val s = summary
-                                        if (s == null) {
-                                            onBack()
-                                            return@launch
-                                        }
-                                        paneId = s.activePane
-                                    }
+                                    closePane(pane)
                                 })
                             }
                         }
@@ -313,6 +328,7 @@ private fun PaneBar(
     session: SessionSummary,
     shown: String?,
     modifier: Modifier = Modifier,
+    onClose: (String) -> Unit,
     onSelect: (String) -> Unit,
 ) {
     val many = session.windows.size > 1 || session.windows.any { it.panes.size > 1 }
@@ -326,6 +342,13 @@ private fun PaneBar(
                     selected = pane.id == shown,
                     onClick = { onSelect(pane.id) },
                     label = { Text(if (pane.exited) "$label ✕" else label) },
+                    trailingIcon = {
+                        Icon(
+                            Icons.Filled.Close,
+                            "Close $label",
+                            Modifier.size(FilterChipDefaults.IconSize).clickable { onClose(pane.id) },
+                        )
+                    },
                     modifier = Modifier.padding(horizontal = 2.dp),
                 )
             }
