@@ -2,6 +2,7 @@ package io.github.jedipunkz.comlink.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -11,6 +12,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -25,6 +27,7 @@ import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -73,6 +76,9 @@ fun LinkStatus(state: LinkState?, onRetry: () -> Unit) {
     }
 }
 
+/** The agent keeps at most this many characters of a session name. */
+private const val MAX_SESSION_NAME = 64
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun SessionsScreen(app: ComlinkApp, hostId: String, onOpen: (String) -> Unit, onBack: () -> Unit) {
@@ -82,6 +88,7 @@ fun SessionsScreen(app: ComlinkApp, hostId: String, onOpen: (String) -> Unit, on
     var sessions by remember { mutableStateOf<List<SessionSummary>>(emptyList()) }
     var error by remember { mutableStateOf<String?>(null) }
     var killing by remember { mutableStateOf<SessionSummary?>(null) }
+    var renaming by remember { mutableStateOf<SessionSummary?>(null) }
     val scroll = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val badge = MaterialShapes.Clover4Leaf.toShape()
 
@@ -155,11 +162,44 @@ fun SessionsScreen(app: ComlinkApp, hostId: String, onOpen: (String) -> Unit, on
                         onClick = { onOpen(s.id) },
                         enabled = !s.exited,
                     ) {
-                        IconButton(onClick = { killing = s }) { Icon(Icons.Filled.Close, "Kill") }
+                        Row {
+                            IconButton(onClick = { renaming = s }) { Icon(Icons.Filled.Edit, "Rename") }
+                            IconButton(onClick = { killing = s }) { Icon(Icons.Filled.Close, "Kill") }
+                        }
                     }
                 }
             }
         }
+    }
+
+    renaming?.let { s ->
+        var name by remember(s.id) { mutableStateOf(s.name.orEmpty()) }
+        AlertDialog(
+            onDismissRequest = { renaming = null },
+            title = { Text("Rename session") },
+            text = {
+                OutlinedTextField(
+                    name, { name = it.take(MAX_SESSION_NAME) },
+                    label = { Text("Name (empty: none)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    renaming = null
+                    scope.launch {
+                        try {
+                            conn?.ffi?.renameSession(s.id, name.trim().ifEmpty { null })
+                        } catch (e: Exception) {
+                            error = e.message
+                        }
+                        refresh()
+                    }
+                }) { Text("Save") }
+            },
+            dismissButton = { TextButton(onClick = { renaming = null }) { Text("Cancel") } },
+        )
     }
 
     killing?.let { s ->
