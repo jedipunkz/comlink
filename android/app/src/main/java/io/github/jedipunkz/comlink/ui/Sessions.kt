@@ -88,6 +88,7 @@ fun SessionsScreen(app: ComlinkApp, hostId: String, onOpen: (String) -> Unit, on
     var error by remember { mutableStateOf<String?>(null) }
     var killing by remember { mutableStateOf<SessionSummary?>(null) }
     var renaming by remember { mutableStateOf<SessionSummary?>(null) }
+    var creating by remember { mutableStateOf(false) }
     val scroll = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val badge = MaterialShapes.Clover4Leaf.toShape()
 
@@ -124,16 +125,7 @@ fun SessionsScreen(app: ComlinkApp, hostId: String, onOpen: (String) -> Unit, on
                 ExtendedFloatingActionButton(
                     text = { Text("New session") },
                     icon = { Icon(Icons.Filled.Add, null) },
-                    onClick = {
-                        scope.launch {
-                            val client = conn.ffi ?: return@launch
-                            try {
-                                onOpen(client.createSession(null, 80u, 24u).id)
-                            } catch (e: Exception) {
-                                error = e.message
-                            }
-                        }
-                    },
+                    onClick = { creating = true },
                 )
             }
         },
@@ -169,6 +161,36 @@ fun SessionsScreen(app: ComlinkApp, hostId: String, onOpen: (String) -> Unit, on
                 }
             }
         }
+    }
+
+    if (creating) {
+        var name by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { creating = false },
+            title = { Text("New session") },
+            text = {
+                CompactTextField(
+                    name, { name = it.take(MAX_SESSION_NAME) },
+                    label = "Name (empty: none)",
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    creating = false
+                    scope.launch {
+                        val client = conn?.ffi ?: return@launch
+                        try {
+                            onOpen(client.createSession(name.trim().ifEmpty { null }, 80u, 24u).id)
+                        } catch (e: Exception) {
+                            error = e.message
+                        }
+                    }
+                }) { Text("Create") }
+            },
+            dismissButton = { TextButton(onClick = { creating = false }) { Text("Cancel") } },
+        )
     }
 
     renaming?.let { s ->
