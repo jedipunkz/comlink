@@ -1,6 +1,6 @@
 use std::num::NonZeroU16;
 
-use comlink_proto::Snapshot;
+use comlink_proto::{Snapshot, clamp_size};
 
 use crate::Error;
 
@@ -8,6 +8,12 @@ const SCROLLBACK_LINES: usize = 10_000;
 
 fn nz(v: u16) -> NonZeroU16 {
     NonZeroU16::new(v).unwrap_or(NonZeroU16::MIN)
+}
+
+/// `(rows, cols)` for vt100, clamped (#37).
+fn dims(cols: u16, rows: u16) -> (NonZeroU16, NonZeroU16) {
+    let (cols, rows) = clamp_size(cols, rows);
+    (nz(rows), nz(cols))
 }
 
 /// Resume position of one attached session: which output offset comes next.
@@ -76,7 +82,10 @@ pub struct TerminalState {
 impl TerminalState {
     pub fn new(cols: u16, rows: u16) -> Self {
         Self {
-            parser: vt100::Parser::new(nz(rows), nz(cols), SCROLLBACK_LINES),
+            parser: {
+                let (rows, cols) = dims(cols, rows);
+                vt100::Parser::new(rows, cols, SCROLLBACK_LINES)
+            },
             drawn: Vec::new(),
             full_redraw: true,
         }
@@ -93,16 +102,18 @@ impl TerminalState {
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
-        self.parser.set_size(nz(rows), nz(cols));
+        let (rows, cols) = dims(cols, rows);
+        self.parser.set_size(rows, cols);
         self.full_redraw = true;
     }
 
     /// Replace the state with a snapshot, keeping the local size.
     pub fn reset(&mut self, snapshot: &Snapshot) {
         let (rows, cols) = self.parser.screen().size();
-        self.parser = vt100::Parser::new(nz(snapshot.rows), nz(snapshot.cols), SCROLLBACK_LINES);
+        let (snap_rows, snap_cols) = dims(snapshot.cols, snapshot.rows);
+        self.parser = vt100::Parser::new(snap_rows, snap_cols, SCROLLBACK_LINES);
         self.parser.process(&snapshot.data);
-        if (rows.get(), cols.get()) != (snapshot.rows, snapshot.cols) {
+        if (rows, cols) != (snap_rows, snap_cols) {
             self.parser.set_size(rows, cols);
         }
         self.full_redraw = true;
@@ -156,6 +167,23 @@ impl TerminalState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use comlink_proto::{MAX_COLS, MAX_ROWS};
+
+    #[test]
+    fn sizes_are_clamped() {
+        let mut t = TerminalState::new(u16::MAX, u16::MAX);
+        assert_eq!(t.size(), (MAX_COLS, MAX_ROWS));
+        t.resize(80, 24);
+        let snapshot = Snapshot {
+            offset: 0,
+            cols: u16::MAX,
+            rows: u16::MAX,
+            data: b"\x1bchi".to_vec(),
+        };
+        t.reset(&snapshot);
+        assert_eq!(t.size(), (80, 24));
+        assert_eq!(t.screen().contents(), "hi");
+    }
 
     #[test]
     fn tracker_dedupes_and_detects_gaps() {
