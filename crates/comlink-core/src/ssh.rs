@@ -6,7 +6,7 @@
 
 use std::any::Any;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -456,6 +456,27 @@ async fn try_key(
 }
 
 /// Default identity files tried by the CLI, like OpenSSH.
+/// Result of [`check_key_file`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum KeyFileStatus {
+    /// Loads with the given passphrase (or needs none).
+    Usable,
+    /// Encrypted, and no passphrase was given.
+    Encrypted,
+    /// Unreadable, unsupported, or the passphrase is wrong.
+    Unusable(String),
+}
+
+/// Load a private key file without connecting, so a client can ask for its
+/// passphrase before authentication starts.
+pub fn check_key_file(path: &Path, passphrase: Option<&str>) -> KeyFileStatus {
+    match russh::keys::load_secret_key(path, passphrase) {
+        Ok(_) => KeyFileStatus::Usable,
+        Err(russh::keys::Error::KeyIsEncrypted) => KeyFileStatus::Encrypted,
+        Err(e) => KeyFileStatus::Unusable(e.to_string()),
+    }
+}
+
 pub fn default_identity_files() -> Vec<PathBuf> {
     let Some(home) = std::env::var_os("HOME") else {
         return Vec::new();
@@ -652,5 +673,44 @@ mod tests {
         let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&s.path), 0o600);
         assert_eq!(mode(s.path.parent().unwrap()), 0o700);
+    }
+
+    #[test]
+    fn check_key_file_reports_encryption_and_bad_passphrase() {
+        use russh::keys::ssh_key::{Cipher, Kdf, LineEnding};
+        let plain = PrivateKey::from(russh::keys::ssh_key::private::Ed25519Keypair::from_seed(
+            &[9; 32],
+        ));
+        // One bcrypt round keeps the test fast; the salt is fixed so no RNG is needed.
+        let kdf = Kdf::Bcrypt {
+            salt: vec![1; 16],
+            rounds: 1,
+        };
+        let encrypted = plain
+            .encrypt_with(Cipher::Aes256Ctr, kdf, 7, "secret")
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, k: &PrivateKey| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, k.to_openssh(LineEnding::LF).unwrap().as_bytes()).unwrap();
+            path
+        };
+        let plain_path = write("plain", &plain);
+        let enc_path = write("enc", &encrypted);
+
+        assert_eq!(check_key_file(&plain_path, None), KeyFileStatus::Usable);
+        assert_eq!(check_key_file(&enc_path, None), KeyFileStatus::Encrypted);
+        assert_eq!(
+            check_key_file(&enc_path, Some("secret")),
+            KeyFileStatus::Usable
+        );
+        assert!(matches!(
+            check_key_file(&enc_path, Some("wrong")),
+            KeyFileStatus::Unusable(_)
+        ));
+        assert!(matches!(
+            check_key_file(&dir.path().join("missing"), None),
+            KeyFileStatus::Unusable(_)
+        ));
     }
 }
