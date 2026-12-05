@@ -458,6 +458,17 @@ impl ComlinkHost {
     pub fn reconnect_now(&self) {
         self.client.reconnect_now();
     }
+
+    /// Disconnect and stay offline until `resume` (the app went to the
+    /// background). Attached sessions are kept and catch up on resume.
+    pub fn pause(&self) {
+        self.client.pause();
+    }
+
+    /// Connect again after `pause`.
+    pub fn resume(&self) {
+        self.client.resume();
+    }
 }
 
 /// One attached pane. Closing it detaches; the pane keeps running.

@@ -82,6 +82,8 @@ enum HostCmd {
     Resize(StreamId, u16, u16),
     Detach(StreamId),
     ReconnectNow,
+    Pause,
+    Resume,
 }
 
 /// Handle to a host's connection. Cheap to clone. The host task stops when
@@ -122,6 +124,7 @@ impl HostClient {
             streams: HashMap::new(),
             channels: HashMap::new(),
             close_when_idle,
+            paused: false,
         };
         tokio::spawn(task.run());
         (
@@ -315,6 +318,21 @@ impl HostClient {
     /// network change.
     pub fn reconnect_now(&self) {
         let _ = self.cmd.send(HostCmd::ReconnectNow);
+    }
+
+    /// Disconnect and stop reconnecting (and pinging) until [`resume`],
+    /// e.g. while the app is in the background. Attached streams and
+    /// queued requests are kept; after `resume` the streams re-attach from
+    /// their offsets, so a resume is an incremental catch-up.
+    ///
+    /// [`resume`]: Self::resume
+    pub fn pause(&self) {
+        let _ = self.cmd.send(HostCmd::Pause);
+    }
+
+    /// Connect again now after [`pause`](Self::pause). No-op if not paused.
+    pub fn resume(&self) {
+        let _ = self.cmd.send(HostCmd::Resume);
     }
 }
 
@@ -531,6 +549,8 @@ struct HostTask {
     streams: HashMap<StreamId, Stream>,
     channels: HashMap<ChannelId, StreamId>,
     close_when_idle: bool,
+    /// Disconnected on purpose ([`HostClient::pause`]): no reconnects.
+    paused: bool,
     fatal: Arc<OnceLock<String>>,
 }
 
@@ -556,7 +576,7 @@ impl HostTask {
         loop {
             let wake = tokio::select! {
                 cmd = self.cmd.recv() => Wake::Cmd(cmd),
-                w = wait_state(&mut self.state) => w,
+                w = wait_state(&mut self.state), if !self.paused => w,
             };
             let keep_going = match wake {
                 Wake::Cmd(None) => false,
@@ -814,8 +834,21 @@ impl HostTask {
                 }
             }
             HostCmd::ReconnectNow => {
-                if !matches!(self.state, LinkState::Connecting { .. }) {
+                if !self.paused && !matches!(self.state, LinkState::Connecting { .. }) {
                     self.drop_link();
+                    self.backoff.reset();
+                    self.start_connect();
+                }
+            }
+            HostCmd::Pause => {
+                // Dropping a link closes it; dropping an in-flight connect
+                // discards its result.
+                self.paused = true;
+                self.drop_link();
+            }
+            HostCmd::Resume => {
+                if self.paused {
+                    self.paused = false;
                     self.backoff.reset();
                     self.start_connect();
                 }
