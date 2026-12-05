@@ -53,6 +53,16 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onStart() {
+        super.onStart()
+        (application as ComlinkApp).connections.onForeground()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        (application as ComlinkApp).connections.onBackground()
+    }
 }
 
 /** Material 3 Expressive, with colors from the wallpaper (Android 12+). */

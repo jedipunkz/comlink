@@ -7,8 +7,13 @@ import io.github.jedipunkz.comlink.data.KeyRepository
 import io.github.jedipunkz.comlink.data.NO_KEY
 import io.github.jedipunkz.comlink.data.Sealer
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -89,6 +94,43 @@ class Connections(
     private val _questions = MutableStateFlow<HostKeyQuestion?>(null)
     val questions: StateFlow<HostKeyQuestion?> = _questions
 
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var pauseJob: Job? = null
+    /** Connections are paused: the app has been in the background a while. */
+    private var paused = false
+
+    /**
+     * The app left the foreground. After [PAUSE_DELAY_MS] every connection
+     * disconnects and stops reconnecting and pinging, to save battery. The
+     * sessions keep running on the server. Call on the main thread.
+     */
+    fun onBackground() {
+        pauseJob?.cancel()
+        pauseJob = scope.launch {
+            delay(PAUSE_DELAY_MS)
+            val all = synchronized(open) {
+                paused = true
+                open.values.toList()
+            }
+            all.forEach { it.ffi?.pause() }
+        }
+    }
+
+    /**
+     * The app is in the foreground again: reconnect paused connections now.
+     * Attached sessions catch up on what they missed. Call on the main thread.
+     */
+    fun onForeground() {
+        pauseJob?.cancel()
+        pauseJob = null
+        val all = synchronized(open) {
+            if (!paused) return
+            paused = false
+            open.values.toList()
+        }
+        all.forEach { it.ffi?.resume() }
+    }
+
     /**
      * The connection to [host], connecting if needed. Concurrent callers for
      * the same host share one connection.
@@ -138,7 +180,14 @@ class Connections(
         // Closed while connecting (host edited or deleted, Retry): drop this
         // one; the screens ask again for the new generation.
         val current = synchronized(open) {
-            (_generations.value[host.id] == generation).also { if (it) open[host.id] = conn }
+            (_generations.value[host.id] == generation).also {
+                if (it) {
+                    open[host.id] = conn
+                    // Opened in the background (a screen asked again): stay
+                    // offline until the app returns.
+                    if (paused) conn.ffi?.pause()
+                }
+            }
         }
         if (!current) {
             conn.closeClient()
@@ -172,5 +221,7 @@ class Connections(
 
     private companion object {
         const val QUESTION_TIMEOUT_MS = 120_000L
+        /** Short trips to another app (e.g. to copy text) keep the connection. */
+        const val PAUSE_DELAY_MS = 60_000L
     }
 }
