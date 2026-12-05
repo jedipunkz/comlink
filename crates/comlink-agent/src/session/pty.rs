@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anyhow::Context;
 use bytes::Bytes;
+use comlink_proto::clamp_size;
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::{Pid, getpgrp, getsid};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -233,10 +234,11 @@ impl LocalPty {
     /// async runtime's worker threads (`spawn_blocking`).
     pub fn spawn(req: &SpawnSpec, shell: &Path, input_budget: usize) -> anyhow::Result<Spawned> {
         let name = &req.pane_id;
+        let (cols, rows) = clamp_size(req.cols, req.rows);
         let pair = native_pty_system()
             .openpty(PtySize {
-                rows: req.rows.max(1),
-                cols: req.cols.max(1),
+                rows,
+                cols,
                 pixel_width: 0,
                 pixel_height: 0,
             })

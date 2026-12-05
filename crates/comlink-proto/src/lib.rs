@@ -17,6 +17,17 @@ pub mod paths;
 /// panes.
 pub const PROTOCOL_VERSION: u32 = 3;
 
+/// Largest terminal size the agent and clients accept. The terminal models
+/// allocate every cell up front, so a client-supplied size must be bounded
+/// (#37). Larger requests are clamped, not rejected.
+pub const MAX_COLS: u16 = 1000;
+pub const MAX_ROWS: u16 = 500;
+
+/// `(cols, rows)` clamped to `1..=MAX_COLS` and `1..=MAX_ROWS`.
+pub fn clamp_size(cols: u16, rows: u16) -> (u16, u16) {
+    (cols.clamp(1, MAX_COLS), rows.clamp(1, MAX_ROWS))
+}
+
 /// Opaque session identifier assigned by the agent.
 pub type SessionId = String;
 

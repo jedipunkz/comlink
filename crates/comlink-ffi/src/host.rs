@@ -197,8 +197,10 @@ pub trait SessionListener: Send + Sync {
 }
 
 /// A terminal dimension: at least 1, at most `u16::MAX`.
-fn dim(v: u32) -> u16 {
-    v.clamp(1, u16::MAX.into()) as u16
+/// `(cols, rows)` from the app, clamped to what the agent accepts (#37).
+fn dims(cols: u32, rows: u32) -> (u16, u16) {
+    let narrow = |v: u32| v.min(u16::MAX.into()) as u16;
+    comlink_core::proto::clamp_size(narrow(cols), narrow(rows))
 }
 
 struct AbortOnDrop(JoinHandle<()>);
@@ -316,7 +318,7 @@ impl ComlinkHost {
         cols: u32,
         rows: u32,
     ) -> Result<SessionSummary, ComlinkError> {
-        let (cols, rows) = (dim(cols), dim(rows));
+        let (cols, rows) = dims(cols, rows);
         let client = self.client.clone();
         let info =
             on_runtime(async move { client.create_session(name, cols, rows, None).await }).await?;
@@ -339,7 +341,7 @@ impl ComlinkHost {
         cols: u32,
         rows: u32,
     ) -> Result<PaneCreated, ComlinkError> {
-        let (cols, rows) = (dim(cols), dim(rows));
+        let (cols, rows) = dims(cols, rows);
         let client = self.client.clone();
         let (session, pane_id) = on_runtime(async move {
             client
@@ -362,7 +364,7 @@ impl ComlinkHost {
         cols: u32,
         rows: u32,
     ) -> Result<PaneCreated, ComlinkError> {
-        let (cols, rows) = (dim(cols), dim(rows));
+        let (cols, rows) = dims(cols, rows);
         let direction = if down {
             SplitDirection::Down
         } else {
@@ -406,7 +408,7 @@ impl ComlinkHost {
         rows: u32,
         listener: Arc<dyn SessionListener>,
     ) -> Arc<ComlinkSession> {
-        let (cols, rows) = (dim(cols), dim(rows));
+        let (cols, rows) = dims(cols, rows);
         let _rt = RUNTIME.enter();
         let (stream, mut events) =
             self.client
@@ -480,7 +482,8 @@ impl ComlinkSession {
     }
 
     pub fn resize(&self, cols: u32, rows: u32) {
-        self.stream.resize(dim(cols), dim(rows));
+        let (cols, rows) = dims(cols, rows);
+        self.stream.resize(cols, rows);
     }
 
     pub fn detach(&self) {

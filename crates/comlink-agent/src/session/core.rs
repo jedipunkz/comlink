@@ -6,7 +6,7 @@
 //! I/O and holds no locks; the session actor owns it exclusively.
 
 use bytes::Bytes;
-use comlink_proto::{ResumeMode, Snapshot};
+use comlink_proto::{ResumeMode, Snapshot, clamp_size};
 
 use crate::ring::RingBuffer;
 use crate::term::{ResumeRequest, TermModel};
@@ -83,7 +83,8 @@ impl PaneCore {
         snapshot_lines: usize,
         init: CoreInit,
     ) -> Self {
-        let mut term = TermModel::new(cols.max(1), rows.max(1), snapshot_lines, init.token);
+        let (cols, rows) = clamp_size(cols, rows);
+        let mut term = TermModel::new(cols, rows, snapshot_lines, init.token);
         if let Some(screen) = init.screen {
             term.process(&screen);
             // Queries in a replayed screen were answered by the old PTY.
@@ -131,7 +132,7 @@ impl PaneCore {
 
     /// Returns `true` if the size changed.
     pub fn resize(&mut self, cols: u16, rows: u16) -> bool {
-        let (cols, rows) = (cols.max(1), rows.max(1));
+        let (cols, rows) = clamp_size(cols, rows);
         if self.term.size() == (cols, rows) {
             return false;
         }
@@ -161,6 +162,18 @@ impl PaneCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use comlink_proto::{MAX_COLS, MAX_ROWS};
+
+    #[test]
+    fn client_sizes_are_clamped() {
+        let mut core = PaneCore::new(u16::MAX, u16::MAX, 1024, 10);
+        assert_eq!(core.size(), (MAX_COLS, MAX_ROWS));
+        assert!(core.resize(80, 0));
+        assert_eq!(core.size(), (80, 1));
+        assert!(core.resize(u16::MAX, 30));
+        assert_eq!(core.size(), (MAX_COLS, 30));
+        assert!(!core.resize(u16::MAX, 30));
+    }
 
     fn snapshot_resume() -> Resume {
         let mut core = PaneCore::new(80, 24, 1024, 100);
