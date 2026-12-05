@@ -149,7 +149,7 @@ comlink-cli --ssh me@server kill 1
 ```
 
 - 🎯 Target: `--ssh [user@]host[:port]` (or `-p PORT`). `export COMLINK_SSH=me@server` sets the default.
-- 🔑 Keys: ssh-agent (`$SSH_AUTH_SOCK`), then `~/.ssh/id_ed25519`, `id_ecdsa`, `id_rsa`; or `-i FILE`. Passphrase-protected key files work only through ssh-agent.
+- 🔑 Keys: ssh-agent (`$SSH_AUTH_SOCK`), then `~/.ssh/id_ed25519`, `id_ecdsa`, `id_rsa`; or `-i FILE`, which asks for the passphrase of an encrypted key on the terminal. Default key files with a passphrase work only through ssh-agent.
 - 🛡️ Host keys: confirmed on first connection (type `yes`) and stored in `~/.config/comlink/known_hosts`. A changed host key is refused; delete its line to accept the new key.
 - 🏠 Without `--ssh`, the CLI uses the agent on the local machine.
 - 📖 All commands and options: `comlink-cli --help`.
