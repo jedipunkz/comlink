@@ -1,4 +1,5 @@
-# cargo-deny policy. CI runs `cargo deny check` on every push/PR and daily.
+# cargo-deny policy. CI runs `cargo deny check` on pushes/PRs that change
+# dependencies or this file, and daily.
 
 [graph]
 all-features = true

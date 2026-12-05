@@ -1,11 +1,11 @@
 name: Release APK
 
-# After CI passes on main, build a signed release APK and publish it as the
-# "android-latest" prerelease, replacing the previous one. Phones install it
-# from https://github.com/jedipunkz/comlink/releases/download/android-latest/comlink.apk
+# After the Android workflow passes on main, build a signed release APK and
+# publish it as the "android-latest" prerelease, replacing the previous one.
+# Phones install it from https://github.com/jedipunkz/comlink/releases/download/android-latest/comlink.apk
 on:
   workflow_run:
-    workflows: [CI]
+    workflows: [Android]
     types: [completed]
     branches: [main]
   workflow_dispatch:
