@@ -48,9 +48,12 @@ import uniffi.comlink_ffi.SessionSummary
 
 /** The connection to a saved host; null while connecting starts. */
 @Composable
-fun rememberConnection(app: ComlinkApp, hostId: String, retry: Int = 0): Pair<Host?, HostConnection?> {
+fun rememberConnection(app: ComlinkApp, hostId: String): Pair<Host?, HostConnection?> {
     val host = remember(hostId) { app.hosts.get(hostId) }
-    val conn by produceState<HostConnection?>(null, host, retry) {
+    // A new generation: the connection was closed (Retry, host or key
+    // changed); get the new one.
+    val generation = app.connections.generations.collectAsState().value[hostId] ?: 0
+    val conn by produceState<HostConnection?>(null, host, generation) {
         value = host?.let { app.connections.get(it) }
     }
     return host to conn
@@ -73,8 +76,7 @@ fun LinkStatus(state: LinkState?, onRetry: () -> Unit) {
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun SessionsScreen(app: ComlinkApp, hostId: String, onOpen: (String) -> Unit, onBack: () -> Unit) {
-    var retry by remember { mutableStateOf(0) }
-    val (host, conn) = rememberConnection(app, hostId, retry)
+    val (host, conn) = rememberConnection(app, hostId)
     val state = conn?.state?.collectAsState()?.value
     val scope = rememberCoroutineScope()
     var sessions by remember { mutableStateOf<List<SessionSummary>>(emptyList()) }
@@ -133,7 +135,6 @@ fun SessionsScreen(app: ComlinkApp, hostId: String, onOpen: (String) -> Unit, on
         Column(Modifier.padding(padding).fillMaxSize()) {
             LinkStatus(state) {
                 host?.let { app.connections.close(it.id) }
-                retry++
             }
             error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(12.dp)) }
             if (state is LinkState.Connected && sessions.isEmpty()) {
