@@ -4,7 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
-import android.graphics.Typeface
+import io.github.jedipunkz.comlink.data.TerminalSettings
 import android.os.LocaleList
 import android.text.InputType
 import android.util.TypedValue
@@ -68,8 +68,14 @@ class TerminalView(context: Context) : View(context) {
     val alt: StateFlow<Boolean> = _alt
 
     private val density = resources.displayMetrics
-    private var fontSizeSp = 14f
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.MONOSPACE }
+    private var fontSizeSp = TerminalSettings.DEFAULT_FONT_SP
+    private var faces = TerminalFont.SYSTEM.load(context.assets)
+    private var font = TerminalFont.SYSTEM
+    private var theme = TerminalTheme.CLASSIC
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = faces.regular }
+
+    /** Called with the new size after a pinch zoom. */
+    var onFontSizeChanged: ((Float) -> Unit)? = null
     private val fill = Paint()
     private var cellW = 1f
     private var cellH = 1f
@@ -88,8 +94,23 @@ class TerminalView(context: Context) : View(context) {
     init {
         isFocusable = true
         isFocusableInTouchMode = true
-        setBackgroundColor(Palette.DEFAULT_BG)
+        setBackgroundColor(theme.background)
         updateMetrics()
+    }
+
+    /** Apply font, size and colors; a font or size change resizes the grid. */
+    fun applySettings(settings: TerminalSettings) {
+        if (settings.font != font) {
+            font = settings.font
+            faces = font.load(context.assets)
+            paint.fontFeatureSettings = faces.features
+        }
+        theme = settings.theme
+        setBackgroundColor(theme.background)
+        fontSizeSp = settings.fontSizeSp
+        updateMetrics()
+        updateGrid(width, height)
+        invalidate()
     }
 
     // ---------------------------------------------------------------- frames
@@ -363,11 +384,16 @@ class TerminalView(context: Context) : View(context) {
 
     private val scale = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScale(detector: ScaleGestureDetector): Boolean {
-            fontSizeSp = (fontSizeSp * detector.scaleFactor).coerceIn(MIN_FONT_SP, MAX_FONT_SP)
+            fontSizeSp = (fontSizeSp * detector.scaleFactor)
+                .coerceIn(TerminalSettings.MIN_FONT_SP, TerminalSettings.MAX_FONT_SP)
             updateMetrics()
             updateGrid(width, height)
             invalidate()
             return true
+        }
+
+        override fun onScaleEnd(detector: ScaleGestureDetector) {
+            onFontSizeChanged?.invoke(fontSizeSp)
         }
     })
 
@@ -381,6 +407,7 @@ class TerminalView(context: Context) : View(context) {
     // ---------------------------------------------------------------- layout
 
     private fun updateMetrics() {
+        paint.typeface = faces.regular
         paint.textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, fontSizeSp, density)
         val fm = paint.fontMetrics
         cellW = paint.measureText("M")
@@ -419,24 +446,26 @@ class TerminalView(context: Context) : View(context) {
 
     private fun color(c: TermColor, default: Int, bold: Boolean): Int = when (c) {
         is TermColor.Default -> default
-        // Bold makes the eight basic colors bright, as xterm does.
-        is TermColor.Indexed -> Palette.indexed(c.index.toInt().let { if (bold && it < 8) it + 8 else it })
+        // In themes that want it, bold makes the eight basic colors bright, as xterm does.
+        is TermColor.Indexed -> theme.indexed(
+            c.index.toInt().let { if (bold && theme.boldIsBright && it < 8) it + 8 else it },
+        )
         is TermColor.Rgb -> Palette.rgb(c.r.toInt(), c.g.toInt(), c.b.toInt())
     }
 
     private fun drawSpan(canvas: Canvas, span: Span, top: Float) {
-        var fg = color(span.fg, Palette.DEFAULT_FG, span.bold)
-        var bg = color(span.bg, Palette.DEFAULT_BG, false)
+        var fg = color(span.fg, theme.foreground, span.bold)
+        var bg = color(span.bg, theme.background, false)
         if (span.inverse) fg = bg.also { bg = fg }
         val x = span.col.toInt() * cellW
         val w = span.width.toInt() * cellW
-        if (bg != Palette.DEFAULT_BG) {
+        if (bg != theme.background) {
             fill.color = bg
             canvas.drawRect(x, top, x + w, top + cellH, fill)
         }
         paint.color = fg
         if (span.dim) paint.alpha = 0x99
-        paint.isFakeBoldText = span.bold
+        paint.typeface = if (span.bold) faces.bold else faces.regular
         paint.textSkewX = if (span.italic) -0.25f else 0f
         paint.isUnderlineText = span.underline
         val baseline = top + ascent
@@ -462,7 +491,7 @@ class TerminalView(context: Context) : View(context) {
         if (!f.cursorVisible) return
         val x = f.cursorCol.toInt() * cellW
         val y = f.cursorRow.toInt() * cellH
-        fill.color = Palette.CURSOR
+        fill.color = theme.cursor
         if (hasFocus()) {
             fill.alpha = 0x80
             fill.style = Paint.Style.FILL
@@ -479,16 +508,15 @@ class TerminalView(context: Context) : View(context) {
     private fun drawPreedit(canvas: Canvas, x: Float, y: Float) {
         if (preedit.isEmpty()) return
         val w = paint.measureText(preedit)
-        fill.color = Palette.DEFAULT_BG
+        fill.color = theme.background
         canvas.drawRect(x, y, x + w, y + cellH, fill)
-        paint.color = Palette.DEFAULT_FG
+        paint.typeface = faces.regular
+        paint.color = theme.foreground
         canvas.drawText(preedit, x, y + ascent, paint)
         canvas.drawLine(x, y + cellH - 1, x + w, y + cellH - 1, paint)
     }
 
     private companion object {
-        const val MIN_FONT_SP = 8f
-        const val MAX_FONT_SP = 32f
         /** `KeyCharacterMap.COMBINING_ACCENT`: a dead key, not a character. */
         const val KeyCharacterMapCombining = 0x80000000.toInt()
     }

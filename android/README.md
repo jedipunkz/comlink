@@ -67,3 +67,9 @@ crypto are too slow on a phone). ABIs: `arm64-v8a`, `x86_64`.
 4. Open a session. The `⋮` menu adds a window or splits the current pane;
    the bar above the terminal switches between panes (one is shown at a
    time) and makes the chosen one the session's active pane.
+
+## Fonts
+
+The bundled fonts in `app/src/main/assets/fonts/` (JetBrains Mono, Fira Code,
+Source Code Pro) are unmodified copies from the google/fonts repository,
+under the SIL Open Font License 1.1 (`*-OFL.txt` next to each font).
