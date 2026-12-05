@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -225,7 +226,9 @@ fun TerminalScreen(
             )
         },
     ) { padding ->
-        Column(Modifier.padding(padding).imePadding().fillMaxSize()) {
+        // The keyboard's inset includes the navigation bar, which the
+        // scaffold's padding already covers; count it once.
+        Column(Modifier.padding(padding).consumeWindowInsets(padding).imePadding().fillMaxSize()) {
             LinkStatus(link) {
                 host?.let { app.connections.close(it.id) }
                 retry++
