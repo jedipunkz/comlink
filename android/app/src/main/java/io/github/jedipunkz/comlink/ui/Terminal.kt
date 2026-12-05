@@ -2,6 +2,7 @@ package io.github.jedipunkz.comlink.ui
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.os.Build
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,7 +25,11 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.MaterialExpressiveTheme
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MotionScheme
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.ToggleButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
@@ -40,7 +45,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -166,105 +173,127 @@ fun TerminalScreen(
         }
     }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text(host?.title ?: "", maxLines = 1) },
-                navigationIcon = {
-                    IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
-                },
-                actions = {
-                    IconButton(onClick = { view.showKeyboard() }) { Icon(Icons.Filled.Edit, "Keyboard") }
-                    IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, "More") }
-                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                        DropdownMenuItem(text = { Text("Paste") }, onClick = {
-                            menu = false
-                            paste()
-                        })
-                        DropdownMenuItem(text = { Text("Copy screen text") }, onClick = {
-                            menu = false
-                            context.getSystemService(ClipboardManager::class.java)
-                                ?.setPrimaryClip(ClipData.newPlainText("terminal", view.screenText()))
-                        })
-                        DropdownMenuItem(text = { Text("Terminal settings") }, onClick = {
-                            menu = false
-                            onSettings()
-                        })
-                        DropdownMenuItem(text = { Text("New window") }, onClick = {
-                            menu = false
-                            act { it.createWindow(sessionId, null, view.cols.toUInt(), view.rows.toUInt()).paneId }
-                        })
-                        shown?.let { pane ->
-                            DropdownMenuItem(text = { Text("Split right") }, onClick = {
-                                menu = false
-                                act { it.splitPane(pane, false, view.cols.toUInt(), view.rows.toUInt()).paneId }
-                            })
-                            DropdownMenuItem(text = { Text("Split down") }, onClick = {
-                                menu = false
-                                act { it.splitPane(pane, true, view.cols.toUInt(), view.rows.toUInt()).paneId }
-                            })
-                            DropdownMenuItem(text = { Text("Close pane") }, onClick = {
-                                menu = false
-                                scope.launch {
-                                    try {
-                                        conn?.ffi?.killPane(pane)
-                                    } catch (e: Exception) {
-                                        status = e.message
-                                    }
-                                    refresh()
-                                    val s = summary
-                                    if (s == null) {
-                                        onBack()
-                                        return@launch
-                                    }
-                                    paneId = s.activePane
-                                }
-                            })
-                        }
-                    }
-                },
-            )
-        },
-    ) { padding ->
-        // The keyboard's inset includes the navigation bar, which the
-        // scaffold's padding already covers; count it once.
-        Column(Modifier.padding(padding).consumeWindowInsets(padding).imePadding().fillMaxSize()) {
-            LinkStatus(link) {
-                host?.let { app.connections.close(it.id) }
-                retry++
-            }
-            summary?.let { s ->
-                PaneBar(s, shown) { pane ->
-                    if (pane != shown) {
-                        paneId = pane
-                        act { it.selectPane(pane); null }
-                    }
-                }
-            }
-            status?.takeIf { link is LinkState.Connected || ended }?.let {
-                Text(
-                    it,
-                    color = if (ended) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-                )
-            }
-            Box(Modifier.weight(1f).fillMaxWidth()) {
-                AndroidView(factory = { view }, modifier = Modifier.fillMaxSize())
-                pressAt?.let { at ->
-                    // A zero-size anchor at the press, so the menu opens there.
-                    Box(Modifier.offset { at }) {
-                        DropdownMenu(expanded = true, onDismissRequest = { pressAt = null }) {
+    BlackChrome {
+        Scaffold(
+            topBar = {
+                TopAppBar(
+                    title = {
+                        Text(
+                            host?.title ?: "",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                    },
+                    navigationIcon = {
+                        IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+                    },
+                    actions = {
+                        IconButton(onClick = { view.showKeyboard() }) { Icon(Icons.Filled.Edit, "Keyboard") }
+                        IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, "More") }
+                        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                             DropdownMenuItem(text = { Text("Paste") }, onClick = {
-                                pressAt = null
+                                menu = false
                                 paste()
                             })
+                            DropdownMenuItem(text = { Text("Copy screen text") }, onClick = {
+                                menu = false
+                                context.getSystemService(ClipboardManager::class.java)
+                                    ?.setPrimaryClip(ClipData.newPlainText("terminal", view.screenText()))
+                            })
+                            DropdownMenuItem(text = { Text("Terminal settings") }, onClick = {
+                                menu = false
+                                onSettings()
+                            })
+                            DropdownMenuItem(text = { Text("New window") }, onClick = {
+                                menu = false
+                                act { it.createWindow(sessionId, null, view.cols.toUInt(), view.rows.toUInt()).paneId }
+                            })
+                            shown?.let { pane ->
+                                DropdownMenuItem(text = { Text("Split right") }, onClick = {
+                                    menu = false
+                                    act { it.splitPane(pane, false, view.cols.toUInt(), view.rows.toUInt()).paneId }
+                                })
+                                DropdownMenuItem(text = { Text("Split down") }, onClick = {
+                                    menu = false
+                                    act { it.splitPane(pane, true, view.cols.toUInt(), view.rows.toUInt()).paneId }
+                                })
+                                DropdownMenuItem(text = { Text("Close pane") }, onClick = {
+                                    menu = false
+                                    scope.launch {
+                                        try {
+                                            conn?.ffi?.killPane(pane)
+                                        } catch (e: Exception) {
+                                            status = e.message
+                                        }
+                                        refresh()
+                                        val s = summary
+                                        if (s == null) {
+                                            onBack()
+                                            return@launch
+                                        }
+                                        paneId = s.activePane
+                                    }
+                                })
+                            }
+                        }
+                    },
+                )
+            },
+        ) { padding ->
+            // The keyboard's inset includes the navigation bar, which the
+            // scaffold's padding already covers; count it once.
+            Column(Modifier.padding(padding).consumeWindowInsets(padding).imePadding().fillMaxSize()) {
+                LinkStatus(link) {
+                    host?.let { app.connections.close(it.id) }
+                    retry++
+                }
+                summary?.let { s ->
+                    PaneBar(s, shown) { pane ->
+                        if (pane != shown) {
+                            paneId = pane
+                            act { it.selectPane(pane); null }
                         }
                     }
                 }
+                status?.takeIf { link is LinkState.Connected || ended }?.let {
+                    Text(
+                        it,
+                        color = if (ended) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                    )
+                }
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                    AndroidView(factory = { view }, modifier = Modifier.fillMaxSize())
+                    pressAt?.let { at ->
+                        // A zero-size anchor at the press, so the menu opens there.
+                        Box(Modifier.offset { at }) {
+                            DropdownMenu(expanded = true, onDismissRequest = { pressAt = null }) {
+                                DropdownMenuItem(text = { Text("Paste") }, onClick = {
+                                    pressAt = null
+                                    paste()
+                                })
+                            }
+                        }
+                    }
+                }
+                ExtraKeys(view, ctrl, alt, ime)
             }
-            ExtraKeys(view, ctrl, alt, ime)
         }
     }
+}
+
+/**
+ * Dark colors with a black background and app bar for the terminal screen,
+ * whatever the app's theme, so the chrome around the terminal is black too.
+ */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun BlackChrome(content: @Composable () -> Unit) {
+    val context = LocalContext.current
+    val dark = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) dynamicDarkColorScheme(context) else darkColorScheme()
+    val colors = dark.copy(background = Color.Black, surface = Color.Black, onBackground = Color.White, onSurface = Color.White)
+    MaterialExpressiveTheme(colorScheme = colors, motionScheme = MotionScheme.expressive(), content = content)
 }
 
 /**
