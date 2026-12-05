@@ -29,6 +29,7 @@ import io.github.jedipunkz.comlink.ui.HostListScreen
 import io.github.jedipunkz.comlink.ui.KeyAddScreen
 import io.github.jedipunkz.comlink.ui.KeyScreen
 import io.github.jedipunkz.comlink.ui.SessionsScreen
+import io.github.jedipunkz.comlink.ui.TerminalSettingsScreen
 import io.github.jedipunkz.comlink.ui.TerminalScreen
 
 class MainActivity : ComponentActivity() {
@@ -83,8 +84,10 @@ private fun App(app: ComlinkApp) {
                 onOpen = { nav.navigate("sessions/$it") },
                 onEdit = { id -> nav.navigate(if (id == null) "edit" else "edit?hostId=$id") },
                 onDeviceKey = { nav.navigate("key") },
+                onSettings = { nav.navigate("settings") },
             )
         }
+        composable("settings") { TerminalSettingsScreen(app, onBack = { nav.popBackStack() }) }
         composable(
             "edit?hostId={hostId}",
             arguments = listOf(navArgument("hostId") { type = NavType.StringType; nullable = true }),
@@ -127,6 +130,7 @@ private fun App(app: ComlinkApp) {
                 hostId = entry.arguments?.getString("hostId").orEmpty(),
                 sessionId = entry.arguments?.getString("sessionId").orEmpty(),
                 onBack = { nav.popBackStack() },
+                onSettings = { nav.navigate("settings") },
             )
         }
     }

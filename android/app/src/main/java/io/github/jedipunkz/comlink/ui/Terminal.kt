@@ -55,7 +55,13 @@ import uniffi.comlink_ffi.SessionSummary
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun TerminalScreen(app: ComlinkApp, hostId: String, sessionId: String, onBack: () -> Unit) {
+fun TerminalScreen(
+    app: ComlinkApp,
+    hostId: String,
+    sessionId: String,
+    onBack: () -> Unit,
+    onSettings: () -> Unit,
+) {
     val context = LocalContext.current
     var retry by remember { mutableStateOf(0) }
     val (host, conn) = rememberConnection(app, hostId, retry)
@@ -67,6 +73,12 @@ fun TerminalScreen(app: ComlinkApp, hostId: String, sessionId: String, onBack: (
     // Where a long press opened the paste menu (pixels in the view); null: closed.
     var pressAt by remember { mutableStateOf<IntOffset?>(null) }
     LaunchedEffect(view) { view.onLongPress = { x, y -> pressAt = IntOffset(x.toInt(), y.toInt()) } }
+    val settings by app.terminalSettings.settings.collectAsState()
+    LaunchedEffect(view, settings) { view.applySettings(settings) }
+    LaunchedEffect(view) {
+        // Pinch zoom changes the saved size, for every terminal.
+        view.onFontSizeChanged = { size -> app.terminalSettings.update { it.copy(fontSizeSp = size) } }
+    }
 
     fun paste() {
         val clip = context.getSystemService(ClipboardManager::class.java)?.primaryClip
@@ -172,6 +184,10 @@ fun TerminalScreen(app: ComlinkApp, hostId: String, sessionId: String, onBack: (
                             menu = false
                             context.getSystemService(ClipboardManager::class.java)
                                 ?.setPrimaryClip(ClipData.newPlainText("terminal", view.screenText()))
+                        })
+                        DropdownMenuItem(text = { Text("Terminal settings") }, onClick = {
+                            menu = false
+                            onSettings()
                         })
                         DropdownMenuItem(text = { Text("New window") }, onClick = {
                             menu = false

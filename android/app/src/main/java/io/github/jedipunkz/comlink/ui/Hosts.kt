@@ -17,6 +17,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
@@ -65,6 +66,7 @@ fun HostListScreen(
     onOpen: (String) -> Unit,
     onEdit: (String?) -> Unit,
     onDeviceKey: () -> Unit,
+    onSettings: () -> Unit,
 ) {
     val hosts by app.hosts.hosts.collectAsState()
     val scroll = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
@@ -76,6 +78,7 @@ fun HostListScreen(
                 title = { Text("Hosts") },
                 actions = {
                     IconButton(onClick = onDeviceKey) { Icon(Icons.Filled.Lock, "Keys") }
+                    IconButton(onClick = onSettings) { Icon(Icons.Filled.Settings, "Terminal settings") }
                 },
                 scrollBehavior = scroll,
             )
