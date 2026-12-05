@@ -71,8 +71,7 @@ fun TerminalScreen(
     onSettings: () -> Unit,
 ) {
     val context = LocalContext.current
-    var retry by remember { mutableStateOf(0) }
-    val (host, conn) = rememberConnection(app, hostId, retry)
+    val (host, conn) = rememberConnection(app, hostId)
     val link = conn?.state?.collectAsState()?.value
     val view = remember { TerminalView(context) }
     var status by remember { mutableStateOf<String?>("Attaching…") }
@@ -246,7 +245,6 @@ fun TerminalScreen(
             Column(Modifier.padding(padding).consumeWindowInsets(padding).imePadding().fillMaxSize()) {
                 LinkStatus(link) {
                     host?.let { app.connections.close(it.id) }
-                    retry++
                 }
                 summary?.let { s ->
                     PaneBar(s, shown) { pane ->

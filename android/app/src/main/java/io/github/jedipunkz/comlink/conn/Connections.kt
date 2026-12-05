@@ -8,9 +8,13 @@ import io.github.jedipunkz.comlink.data.NO_KEY
 import io.github.jedipunkz.comlink.data.Sealer
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.comlink_ffi.ComlinkHost
@@ -72,17 +76,39 @@ class Connections(
     private val knownHostsPath: String,
 ) : HostKeyVerifier {
     private val open = mutableMapOf<String, HostConnection>()
+    /** One per host: callers of [get] for the same host connect one at a time (#38). */
+    private val connecting = mutableMapOf<String, Mutex>()
+    private val _generations = MutableStateFlow<Map<String, Int>>(emptyMap())
+
+    /**
+     * Bumped for a host each time its connection is closed. Screens that
+     * hold a connection watch it and call [get] again, so they all move to
+     * the new connection (#39).
+     */
+    val generations: StateFlow<Map<String, Int>> = _generations
     private val _questions = MutableStateFlow<HostKeyQuestion?>(null)
     val questions: StateFlow<HostKeyQuestion?> = _questions
 
-    /** The connection to [host], connecting if needed. */
+    /**
+     * The connection to [host], connecting if needed. Concurrent callers for
+     * the same host share one connection.
+     */
     suspend fun get(host: Host): HostConnection {
-        synchronized(open) {
-            open[host.id]?.takeIf { it.host == host && it.state.value !is LinkState.Failed }?.let { return it }
+        val lock = synchronized(open) { connecting.getOrPut(host.id) { Mutex() } }
+        return lock.withLock {
+            synchronized(open) {
+                open[host.id]?.takeIf { it.host == host && it.state.value !is LinkState.Failed }
+            } ?: connect(host)
         }
-        close(host.id)
+    }
+
+    private suspend fun connect(host: Host): HostConnection {
+        synchronized(open) { open.remove(host.id) }?.closeClient()
+        val generation = _generations.value[host.id]
         val conn = HostConnection(host)
-        withContext(Dispatchers.IO) {
+        // Not cancellable: a caller that goes away mid-connect must not
+        // leave a connection that is in no map and is never closed.
+        withContext(NonCancellable + Dispatchers.IO) {
             try {
                 val privateKey = when (host.keyId) {
                     NO_KEY -> null
@@ -109,14 +135,28 @@ class Connections(
                 conn.fail(e.message ?: e.toString())
             }
         }
-        synchronized(open) { open[host.id] = conn }
+        // Closed while connecting (host edited or deleted, Retry): drop this
+        // one; the screens ask again for the new generation.
+        val current = synchronized(open) {
+            (_generations.value[host.id] == generation).also { if (it) open[host.id] = conn }
+        }
+        if (!current) {
+            conn.closeClient()
+            conn.fail("Closed")
+        }
         return conn
     }
 
-    /** Disconnect from a host (it was edited, deleted or failed). */
+    /**
+     * Disconnect from a host (it was edited, deleted or failed). Screens
+     * still showing it reconnect through [generations].
+     */
     fun close(hostId: String) {
-        val conn = synchronized(open) { open.remove(hostId) } ?: return
-        conn.closeClient()
+        val conn = synchronized(open) {
+            _generations.update { it + (hostId to (it[hostId] ?: 0) + 1) }
+            open.remove(hostId)
+        }
+        conn?.closeClient()
     }
 
     /** Called by the library on a background thread; waits for the user. */
