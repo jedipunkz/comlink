@@ -4,7 +4,7 @@
 //!   key encrypted with a key held in Android Keystore.
 //! - [`ComlinkHost`]: one multiplexed SSH connection to a host
 //!   (`HostClient`), with session requests and [`ComlinkHost::attach`].
-//! - [`ComlinkSession`]: one attached session. The UI is told when the
+//! - [`ComlinkSession`]: one attached pane. The UI is told when the
 //!   screen changed and pulls the changed rows with
 //!   [`ComlinkSession::take_frame`].
 //!
@@ -20,7 +20,8 @@ use std::sync::LazyLock;
 pub use frame::{Frame, FrameLine, Span, TermColor};
 pub use host::{
     ComlinkHost, ComlinkSession, HostKeyPromptInfo, HostKeyVerifier, HostListener, HostSettings,
-    HostStatus, SessionListener, SessionStatus, SessionSummary,
+    HostStatus, PaneCreated, PaneSummary, SessionListener, SessionStatus, SessionSummary,
+    WindowSummary,
 };
 pub use key::{GeneratedKey, generate_ed25519_key, public_key_of};
 

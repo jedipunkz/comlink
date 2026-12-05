@@ -46,7 +46,9 @@ abstract class UniffiBindgen : DefaultTask() {
             workingDir = root
             commandLine("cargo", "build", "-p", "comlink-ffi", "--lib", "--locked")
         }
-        val lib = root.resolve("target/debug/libcomlink_ffi.so")
+        // The host build of the library, read for its UniFFI metadata.
+        val ext = if (System.getProperty("os.name").startsWith("Mac")) "dylib" else "so"
+        val lib = root.resolve("target/debug/libcomlink_ffi.$ext")
         exec.exec {
             workingDir = root
             commandLine(
@@ -77,13 +79,28 @@ android {
         applicationId = "io.github.jedipunkz.comlink"
         minSdk = 26
         targetSdk = 37
-        versionCode = 1
+        // CI sets the run number, so that each published APK installs over
+        // the previous one.
+        versionCode = System.getenv("COMLINK_VERSION_CODE")?.toInt() ?: 1
         versionName = "0.1.0"
+    }
+
+    // The release key of published APKs (.github/workflows/release.yml).
+    // Without it, release builds are unsigned.
+    val keystore = System.getenv("COMLINK_KEYSTORE")
+    if (keystore != null) {
+        signingConfigs.create("release") {
+            storeFile = file(keystore)
+            storePassword = System.getenv("COMLINK_KEYSTORE_PASSWORD")
+            keyAlias = "comlink"
+            keyPassword = System.getenv("COMLINK_KEYSTORE_PASSWORD")
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.findByName("release")
         }
     }
 

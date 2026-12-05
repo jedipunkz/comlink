@@ -18,14 +18,125 @@ pub struct TermModel {
     parser: vt100::Parser<Scrollback>,
 }
 
+/// Longest resume command accepted (DESIGN.md §5.7).
+pub const MAX_RESUME_COMMAND: usize = 4096;
+
+/// A resume registration read from the output (DESIGN.md §5.7). An empty
+/// `command` removes the registration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeRequest {
+    pub pid: i32,
+    pub command: String,
+}
+
 /// Rows that scrolled off the main screen, oldest first, each as SGR
-/// sequences and text starting from default attributes.
+/// sequences and text starting from default attributes. Also collects
+/// resume registrations, which arrive as OSC sequences, and answers
+/// terminal queries.
 struct Scrollback {
     lines: VecDeque<String>,
     capacity: usize,
+    /// `$COMLINK_PANE_TOKEN` of the pane's program; registrations without
+    /// it are ignored.
+    token: Option<String>,
+    resume: Option<ResumeRequest>,
+    /// Kitty keyboard protocol flags pushed by the program, newest last.
+    /// ponytail: one stack for both screens (the protocol keeps one per
+    /// screen); split it if a program relies on that.
+    keyboard: Vec<u16>,
+    /// Answers to queries, for the program's input.
+    replies: Vec<u8>,
+}
+
+/// Entries kept on the keyboard flag stack.
+const MAX_KEYBOARD_STACK: usize = 16;
+
+impl Scrollback {
+    /// `OSC 7737 ; resume ; <token> ; <pid> ; <command> ST`.
+    fn on_resume(&mut self, params: &[&[u8]]) {
+        let [token, pid, command @ ..] = params else {
+            return;
+        };
+        if self.token.as_deref().map(str::as_bytes) != Some(*token) {
+            tracing::debug!("resume registration with a wrong token ignored");
+            return;
+        }
+        let Some(pid) = std::str::from_utf8(pid)
+            .ok()
+            .and_then(|p| p.parse::<i32>().ok())
+            .filter(|&p| p > 1)
+        else {
+            return;
+        };
+        let command = command.join(&b';');
+        let Ok(command) = String::from_utf8(command) else {
+            return;
+        };
+        if command.len() > MAX_RESUME_COMMAND {
+            return;
+        }
+        self.resume = Some(ResumeRequest { pid, command });
+    }
 }
 
 impl Callbacks for Scrollback {
+    /// Primary device attributes, and the kitty keyboard protocol
+    /// (<https://sw.kovidgoyal.net/kitty/keyboard-protocol/>): programs such
+    /// as Claude Code tell Ctrl+Enter from Enter only once the terminal
+    /// answers its query. Clients send modified Enter as `CSI 13 ; m u`.
+    fn unhandled_csi(
+        &mut self,
+        _: &mut Screen,
+        i1: Option<u8>,
+        i2: Option<u8>,
+        params: &[&[u16]],
+        c: char,
+    ) {
+        let first = params.first().and_then(|p| p.first()).copied();
+        let current = self.keyboard.last().copied().unwrap_or(0);
+        match (i1, i2, c) {
+            (None, None, 'c') if first.unwrap_or(0) == 0 => {
+                // VT220 with ANSI colour, as most terminals answer.
+                self.replies.extend_from_slice(b"\x1b[?62;22c");
+            }
+            (Some(b'?'), None, 'u') => {
+                self.replies
+                    .extend_from_slice(format!("\x1b[?{current}u").as_bytes());
+            }
+            (Some(b'>'), None, 'u') => {
+                if self.keyboard.len() == MAX_KEYBOARD_STACK {
+                    self.keyboard.remove(0);
+                }
+                self.keyboard.push(first.unwrap_or(0));
+            }
+            (Some(b'<'), None, 'u') => {
+                let n = usize::from(first.unwrap_or(1).max(1));
+                self.keyboard
+                    .truncate(self.keyboard.len().saturating_sub(n));
+            }
+            (Some(b'='), None, 'u') => {
+                let flags = first.unwrap_or(0);
+                let mode = params.get(1).and_then(|p| p.first()).copied().unwrap_or(1);
+                let new = match mode {
+                    2 => current | flags,
+                    3 => current & !flags,
+                    _ => flags,
+                };
+                match self.keyboard.last_mut() {
+                    Some(top) => *top = new,
+                    None => self.keyboard.push(new),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn unhandled_osc(&mut self, _: &mut Screen, params: &[&[u8]]) {
+        if let [b"7737", b"resume", rest @ ..] = params {
+            self.on_resume(rest);
+        }
+    }
+
     fn on_scroll(&mut self, contents: RowContents<'_>, alternate_screen: bool) {
         // The alternate screen has no scrollback (as in xterm).
         if alternate_screen || self.capacity == 0 {
@@ -50,10 +161,16 @@ fn nz(v: u16) -> NonZeroU16 {
 }
 
 impl TermModel {
-    pub fn new(cols: u16, rows: u16, scrollback_lines: usize) -> Self {
+    /// `token`: the pane token that resume registrations must carry; `None`
+    /// accepts none.
+    pub fn new(cols: u16, rows: u16, scrollback_lines: usize, token: Option<String>) -> Self {
         let sink = Scrollback {
             lines: VecDeque::new(),
             capacity: scrollback_lines,
+            token,
+            resume: None,
+            keyboard: Vec::new(),
+            replies: Vec::new(),
         };
         Self {
             parser: vt100::Parser::new_with_callbacks(nz(rows), nz(cols), 0, sink),
@@ -62,6 +179,17 @@ impl TermModel {
 
     pub fn process(&mut self, bytes: &[u8]) {
         self.parser.process(bytes);
+    }
+
+    /// The last resume registration seen since the previous call.
+    pub fn take_resume(&mut self) -> Option<ResumeRequest> {
+        self.parser.callbacks_mut().resume.take()
+    }
+
+    /// Answers to terminal queries seen since the previous call, to be
+    /// written to the program's input.
+    pub fn take_replies(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.parser.callbacks_mut().replies)
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
@@ -152,7 +280,7 @@ mod tests {
 
     #[test]
     fn snapshot_reproduces_screen_and_cursor() {
-        let mut t = TermModel::new(20, 5, 100);
+        let mut t = TermModel::new(20, 5, 100, None);
         t.process(b"hello\r\n\x1b[1;31mred\x1b[m world\r\n$ ");
         let snap = t.snapshot(42);
         assert_eq!(snap.offset, 42);
@@ -168,7 +296,7 @@ mod tests {
 
     #[test]
     fn snapshot_reproduces_scrollback() {
-        let mut t = TermModel::new(10, 3, 100);
+        let mut t = TermModel::new(10, 3, 100, None);
         for i in 0..8 {
             t.process(format!("line{i}\r\n").as_bytes());
         }
@@ -180,7 +308,7 @@ mod tests {
 
     #[test]
     fn scrollback_keeps_the_newest_lines_with_attributes() {
-        let mut t = TermModel::new(10, 3, 4);
+        let mut t = TermModel::new(10, 3, 4, None);
         for i in 0..12 {
             t.process(format!("\x1b[32mg{i}\x1b[m n\r\n").as_bytes());
         }
@@ -196,7 +324,7 @@ mod tests {
 
     #[test]
     fn alternate_screen_output_stays_out_of_scrollback() {
-        let mut t = TermModel::new(10, 3, 100);
+        let mut t = TermModel::new(10, 3, 100, None);
         t.process(b"main\r\n");
         t.process(b"\x1b[?1049h");
         for i in 0..10 {
@@ -210,7 +338,7 @@ mod tests {
 
     #[test]
     fn shrinking_the_screen_moves_rows_to_scrollback() {
-        let mut t = TermModel::new(10, 4, 100);
+        let mut t = TermModel::new(10, 4, 100, None);
         t.process(b"a\r\nb\r\nc\r\nd");
         t.resize(10, 2);
         let mut p = replay(&t.snapshot(0), 100);
@@ -220,7 +348,7 @@ mod tests {
 
     #[test]
     fn snapshot_restores_alternate_screen_and_modes() {
-        let mut t = TermModel::new(10, 3, 100);
+        let mut t = TermModel::new(10, 3, 100, None);
         t.process(b"\x1b[?1049h\x1b[?1hfull");
         let p = replay(&t.snapshot(0), 100);
         assert!(p.screen().alternate_screen());
@@ -229,8 +357,50 @@ mod tests {
     }
 
     #[test]
+    fn terminal_queries_are_answered() {
+        let mut t = TermModel::new(80, 24, 10, None);
+        t.process(b"\x1b[c\x1b[?u");
+        assert_eq!(t.take_replies(), b"\x1b[?62;22c\x1b[?0u");
+        assert!(t.take_replies().is_empty());
+        // Push, modify, query, pop.
+        t.process(b"\x1b[>1u\x1b[?u\x1b[=8;2u\x1b[?u\x1b[=1;3u\x1b[?u");
+        assert_eq!(t.take_replies(), b"\x1b[?1u\x1b[?9u\x1b[?8u");
+        t.process(b"\x1b[>3u\x1b[<u\x1b[?u\x1b[<5u\x1b[?u");
+        assert_eq!(t.take_replies(), b"\x1b[?8u\x1b[?0u");
+        // DA2 and other CSI sequences are not answered.
+        t.process(b"\x1b[>c\x1b[6n");
+        assert!(t.take_replies().is_empty());
+    }
+
+    #[test]
+    fn resume_registrations_need_the_token() {
+        let mut t = TermModel::new(10, 3, 0, Some("s3cret".into()));
+        t.process(b"\x1b]7737;resume;wrong;42;rm -rf ~\x07");
+        assert_eq!(t.take_resume(), None);
+        t.process(b"\x1b]7737;resume;s3cret;42;claude --continue; echo a\x1b\\");
+        assert_eq!(
+            t.take_resume(),
+            Some(ResumeRequest {
+                pid: 42,
+                command: "claude --continue; echo a".into()
+            })
+        );
+        assert_eq!(t.take_resume(), None);
+        // Empty command: removal.
+        t.process(b"\x1b]7737;resume;s3cret;42;\x07");
+        assert_eq!(t.take_resume().unwrap().command, "");
+        // Bad PIDs are ignored.
+        t.process(b"\x1b]7737;resume;s3cret;1;x\x07\x1b]7737;resume;s3cret;abc;x\x07");
+        assert_eq!(t.take_resume(), None);
+        // Without a token nothing is accepted.
+        let mut t = TermModel::new(10, 3, 0, None);
+        t.process(b"\x1b]7737;resume;;42;x\x07");
+        assert_eq!(t.take_resume(), None);
+    }
+
+    #[test]
     fn snapshot_after_resize() {
-        let mut t = TermModel::new(10, 3, 100);
+        let mut t = TermModel::new(10, 3, 100, None);
         t.process(b"abc");
         t.resize(30, 10);
         let snap = t.snapshot(0);

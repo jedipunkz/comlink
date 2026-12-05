@@ -72,6 +72,10 @@ pub struct Frame {
     pub application_keypad: bool,
     pub bracketed_paste: bool,
     pub alternate_screen: bool,
+    /// The program asked for mouse events (it then scrolls by itself on
+    /// wheel events), and whether in SGR encoding (mode 1006).
+    pub mouse_reporting: bool,
+    pub mouse_sgr: bool,
 }
 
 #[derive(PartialEq)]
@@ -206,6 +210,8 @@ pub(crate) fn take_frame(state: &mut TerminalState) -> Frame {
         application_keypad: screen.application_keypad(),
         bracketed_paste: screen.bracketed_paste(),
         alternate_screen: screen.alternate_screen(),
+        mouse_reporting: screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None,
+        mouse_sgr: screen.mouse_protocol_encoding() == vt100::MouseProtocolEncoding::Sgr,
     }
 }
 
@@ -285,6 +291,16 @@ mod tests {
         assert_eq!((f.cursor_row, f.cursor_col), (1, 2));
         assert!(f.application_cursor && f.bracketed_paste && f.cursor_visible);
         assert!(take_frame(&mut t).lines.is_empty());
+    }
+
+    #[test]
+    fn frames_report_mouse_modes() {
+        let mut t = TerminalState::new(10, 2);
+        let f = take_frame(&mut t);
+        assert!(!f.mouse_reporting && !f.mouse_sgr);
+        t.process(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
+        let f = take_frame(&mut t);
+        assert!(f.alternate_screen && f.mouse_reporting && f.mouse_sgr);
     }
 
     #[test]

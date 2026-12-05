@@ -5,9 +5,11 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Typeface
+import android.os.LocaleList
 import android.text.InputType
 import android.util.TypedValue
 import android.view.GestureDetector
+import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
@@ -16,7 +18,9 @@ import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 import kotlin.math.max
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -34,6 +38,9 @@ import uniffi.comlink_ffi.TermColor
  */
 @SuppressLint("ViewConstructor")
 class TerminalView(context: Context) : View(context) {
+    /** Called with the touch position (in pixels) on a long press. */
+    var onLongPress: ((x: Float, y: Float) -> Unit)? = null
+
     /** Called with the grid size whenever it changes. */
     var onGridSize: ((cols: Int, rows: Int) -> Unit)? = null
 
@@ -42,6 +49,17 @@ class TerminalView(context: Context) : View(context) {
             field = value
             requestFrame()
         }
+
+    /**
+     * Text input through the IME (Japanese and other composed input) instead
+     * of direct key input. Direct input is the default: keyboards then send
+     * each key at once, without predictions.
+     */
+    private val _ime = MutableStateFlow(false)
+    val ime: StateFlow<Boolean> = _ime
+
+    /** Text being composed in the IME, drawn at the cursor until committed. */
+    private var preedit = ""
 
     /** Sticky modifiers from the extra-keys row; cleared after one key. */
     private val _ctrl = MutableStateFlow(false)
@@ -130,6 +148,18 @@ class TerminalView(context: Context) : View(context) {
         send(Paste.encode(text, frame?.bracketedPaste == true))
     }
 
+    fun toggleIme() {
+        _ime.value = !_ime.value
+        preedit = ""
+        // The keyboard is reconfigured only for the focused view; the
+        // toggle button may have taken focus.
+        requestFocus()
+        val imm = context.getSystemService(InputMethodManager::class.java)
+        imm?.restartInput(this)
+        imm?.showSoftInput(this, 0)
+        invalidate()
+    }
+
     fun toggleCtrl() {
         _ctrl.value = !_ctrl.value
     }
@@ -163,9 +193,17 @@ class TerminalView(context: Context) : View(context) {
     override fun onCheckIsTextEditor(): Boolean = true
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
-        outAttrs.inputType = InputType.TYPE_CLASS_TEXT or
-            InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or
-            InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        if (_ime.value) {
+            // A plain text field (conversion candidates need suggestions),
+            // asking for a Japanese layout.
+            outAttrs.inputType = InputType.TYPE_CLASS_TEXT
+            outAttrs.hintLocales = LocaleList(Locale.JAPANESE)
+        } else {
+            // A password-like field keeps keyboards in direct mode, but most
+            // also refuse to switch to Japanese there.
+            outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or
+                InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        }
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or
             EditorInfo.IME_FLAG_NO_FULLSCREEN or
             EditorInfo.IME_ACTION_NONE
@@ -189,6 +227,13 @@ class TerminalView(context: Context) : View(context) {
             return true
         }
 
+        override fun setComposingText(text: CharSequence, newCursorPosition: Int): Boolean {
+            super.setComposingText(text, newCursorPosition)
+            preedit = text.toString()
+            invalidate()
+            return true
+        }
+
         override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
             val e = editable
             if (e != null && getComposingSpanStart(e) >= 0) {
@@ -207,6 +252,10 @@ class TerminalView(context: Context) : View(context) {
         private fun flush() {
             val e = editable ?: return
             if (getComposingSpanStart(e) >= 0) return
+            if (preedit.isNotEmpty()) {
+                preedit = ""
+                invalidate()
+            }
             val text = e.toString()
             e.clear()
             sendText(text)
@@ -264,17 +313,51 @@ class TerminalView(context: Context) : View(context) {
             return true
         }
 
+        // Right arrow: accepts a shell's suggestion (fish shows it in grey).
+        // Sticky modifiers are left for the next key.
+        override fun onDoubleTap(e: MotionEvent): Boolean {
+            send(KeyEncoder.key(Key.Right, applicationCursor = frame?.applicationCursor == true))
+            return true
+        }
+
+        override fun onLongPress(e: MotionEvent) {
+            val listener = onLongPress ?: return
+            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            listener(e.x, e.y)
+        }
+
         override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
             val s = session ?: return false
             scrollAccum -= dy
             val lines = (scrollAccum / cellH).toInt()
-            if (lines != 0) {
-                scrollAccum -= lines * cellH
-                val now = (frame?.viewOffset ?: 0u).toInt()
+            if (lines == 0) return true
+            scrollAccum -= lines * cellH
+            val f = frame
+            if (f != null && (f.mouseReporting || f.alternateScreen)) {
+                scrollProgram(f, lines > 0, abs(lines), e2)
+            } else {
+                val now = (f?.viewOffset ?: 0u).toInt()
                 s.scrollTo(max(0, now + lines).toUInt())
                 requestFrame()
             }
             return true
+        }
+
+        /**
+         * The program scrolls by itself (Claude Code, less, vim, tmux): the
+         * alternate screen has no scrollback. Wheel events if it asked for
+         * mouse events, otherwise arrow keys (xterm's alternate scroll).
+         * Sticky modifiers are left for the next key.
+         */
+        private fun scrollProgram(f: Frame, up: Boolean, steps: Int, at: MotionEvent) {
+            val bytes = if (f.mouseReporting) {
+                val col = (at.x / cellW).toInt().coerceIn(0, cols - 1)
+                val row = (at.y / cellH).toInt().coerceIn(0, rows - 1)
+                Wheel.encode(up, col, row, f.mouseSgr)
+            } else {
+                KeyEncoder.key(if (up) Key.Up else Key.Down, applicationCursor = f.applicationCursor)
+            }
+            repeat(steps) { send(bytes) }
         }
     })
 
@@ -330,6 +413,8 @@ class TerminalView(context: Context) : View(context) {
             for (span in spans) drawSpan(canvas, span, top)
         }
         drawCursor(canvas)
+        // Also while the program hides the cursor (as Claude Code does).
+        frame?.let { drawPreedit(canvas, it.cursorCol.toInt() * cellW, it.cursorRow.toInt() * cellH) }
     }
 
     private fun color(c: TermColor, default: Int, bold: Boolean): Int = when (c) {
@@ -388,6 +473,17 @@ class TerminalView(context: Context) : View(context) {
         canvas.drawRect(x, y, x + cellW, y + cellH, fill)
         fill.style = Paint.Style.FILL
         fill.alpha = 0xFF
+    }
+
+    /** Text being composed, over the screen at the cursor, underlined. */
+    private fun drawPreedit(canvas: Canvas, x: Float, y: Float) {
+        if (preedit.isEmpty()) return
+        val w = paint.measureText(preedit)
+        fill.color = Palette.DEFAULT_BG
+        canvas.drawRect(x, y, x + w, y + cellH, fill)
+        paint.color = Palette.DEFAULT_FG
+        canvas.drawText(preedit, x, y + ascent, paint)
+        canvas.drawLine(x, y + cellH - 1, x + w, y + cellH - 1, paint)
     }
 
     private companion object {

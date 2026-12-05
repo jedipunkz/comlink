@@ -58,7 +58,9 @@ object KeyEncoder {
             Key.F12 -> tilde(24)
             Key.Escape -> "$alt$ESC"
             Key.Tab -> if (mods.shift) "$ESC[Z" else "$alt\t"
-            Key.Enter -> "$alt\r"
+            // Ctrl/Shift+Enter in the kitty keyboard protocol's form (the
+            // agent answers its query), e.g. Claude Code's ctrl+enter.
+            Key.Enter -> if (mods.ctrl || mods.shift) "$ESC[13;${mods.param}u" else "$alt\r"
             Key.Backspace -> alt + if (mods.ctrl) "\b" else "\u007f"
         }
     }
@@ -74,8 +76,13 @@ object KeyEncoder {
         while (i < text.length) {
             val cp = text.codePointAt(i)
             i += Character.charCount(cp)
-            if (mods.alt) out.append(ESC)
             val c = if (cp == '\n'.code) '\r'.code else cp
+            // A soft keyboard's Enter can arrive as text.
+            if (c == '\r'.code && mods.ctrl) {
+                out.append(encodeKey(Key.Enter, mods, false))
+                continue
+            }
+            if (mods.alt) out.append(ESC)
             val ctrl = if (mods.ctrl) control(c) else null
             if (ctrl != null) out.append(ctrl) else out.appendCodePoint(c)
         }
@@ -123,5 +130,20 @@ object Paste {
         }
         val body = clean.toString()
         return (if (bracketed) START + body + END else body).toByteArray(Charsets.UTF_8)
+    }
+}
+
+/** Mouse wheel events, as xterm reports them. */
+object Wheel {
+    /**
+     * One wheel step at the 0-based cell ([col], [row]). [sgr]: the
+     * program enabled SGR encoding (mode 1006); otherwise the X10 form,
+     * whose coordinates stop at 223.
+     */
+    fun encode(up: Boolean, col: Int, row: Int, sgr: Boolean): ByteArray {
+        val button = if (up) 64 else 65
+        if (sgr) return "\u001b[<$button;${col + 1};${row + 1}M".toByteArray(Charsets.UTF_8)
+        fun pos(v: Int) = (32 + (v + 1).coerceAtMost(223)).toByte()
+        return byteArrayOf(0x1b, '['.code.toByte(), 'M'.code.toByte(), (32 + button).toByte(), pos(col), pos(row))
     }
 }

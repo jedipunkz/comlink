@@ -3,11 +3,13 @@ package io.github.jedipunkz.comlink.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
@@ -17,30 +19,39 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ToggleButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import io.github.jedipunkz.comlink.ComlinkApp
+import io.github.jedipunkz.comlink.conn.LinkState
 import io.github.jedipunkz.comlink.terminal.Key
 import io.github.jedipunkz.comlink.terminal.TerminalView
+import kotlinx.coroutines.launch
+import uniffi.comlink_ffi.ComlinkHost
 import uniffi.comlink_ffi.SessionListener
 import uniffi.comlink_ffi.SessionStatus
+import uniffi.comlink_ffi.SessionSummary
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -53,13 +64,57 @@ fun TerminalScreen(app: ComlinkApp, hostId: String, sessionId: String, onBack: (
     var status by remember { mutableStateOf<String?>("Attaching…") }
     var ended by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
+    // Where a long press opened the paste menu (pixels in the view); null: closed.
+    var pressAt by remember { mutableStateOf<IntOffset?>(null) }
+    LaunchedEffect(view) { view.onLongPress = { x, y -> pressAt = IntOffset(x.toInt(), y.toInt()) } }
+
+    fun paste() {
+        val clip = context.getSystemService(ClipboardManager::class.java)?.primaryClip
+        val text = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)
+        if (!text.isNullOrEmpty()) view.paste(text.toString())
+    }
     val ctrl by view.ctrl.collectAsState()
     val alt by view.alt.collectAsState()
+    val ime by view.ime.collectAsState()
+    val scope = rememberCoroutineScope()
+    // The pane shown; null: the session's active pane (DESIGN.md §4.4).
+    var paneId by remember { mutableStateOf<String?>(null) }
+    var summary by remember { mutableStateOf<SessionSummary?>(null) }
+    val shown = paneId ?: summary?.activePane
 
-    DisposableEffect(conn) {
+    suspend fun refresh() {
+        val client = conn?.ffi ?: return
+        try {
+            summary = client.listSessions().find { it.id == sessionId }
+        } catch (e: Exception) {
+            status = e.message
+        }
+    }
+
+    /** Run a pane request; show the pane it returns, if any. */
+    fun act(request: suspend (ComlinkHost) -> String?) {
+        val client = conn?.ffi ?: return
+        scope.launch {
+            try {
+                request(client)?.let { paneId = it }
+            } catch (e: Exception) {
+                status = e.message
+            }
+            refresh()
+        }
+    }
+
+    LaunchedEffect(conn, link is LinkState.Connected) {
+        if (link is LinkState.Connected) refresh()
+    }
+
+    DisposableEffect(conn, paneId) {
+        status = "Attaching…"
+        ended = false
         val client = conn?.ffi
         val session = client?.attach(
             sessionId,
+            paneId,
             view.cols.toUInt(),
             view.rows.toUInt(),
             object : SessionListener {
@@ -78,7 +133,7 @@ fun TerminalScreen(app: ComlinkApp, hostId: String, sessionId: String, onBack: (
                         is SessionStatus.InputDropped -> status = "Offline: ${s.bytes} bytes of input were dropped"
                         is SessionStatus.InputRejected -> status = "The program is not reading input; keys were discarded"
                         is SessionStatus.Exited -> {
-                            status = "Session ended" + (s.exitCode?.let { " (exit $it)" } ?: "")
+                            status = "Pane ended" + (s.exitCode?.let { " (exit $it)" } ?: "")
                             ended = true
                         }
                         is SessionStatus.Fatal -> {
@@ -111,15 +166,44 @@ fun TerminalScreen(app: ComlinkApp, hostId: String, sessionId: String, onBack: (
                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                         DropdownMenuItem(text = { Text("Paste") }, onClick = {
                             menu = false
-                            val clip = context.getSystemService(ClipboardManager::class.java)?.primaryClip
-                            val text = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)
-                            if (!text.isNullOrEmpty()) view.paste(text.toString())
+                            paste()
                         })
                         DropdownMenuItem(text = { Text("Copy screen text") }, onClick = {
                             menu = false
                             context.getSystemService(ClipboardManager::class.java)
                                 ?.setPrimaryClip(ClipData.newPlainText("terminal", view.screenText()))
                         })
+                        DropdownMenuItem(text = { Text("New window") }, onClick = {
+                            menu = false
+                            act { it.createWindow(sessionId, null, view.cols.toUInt(), view.rows.toUInt()).paneId }
+                        })
+                        shown?.let { pane ->
+                            DropdownMenuItem(text = { Text("Split right") }, onClick = {
+                                menu = false
+                                act { it.splitPane(pane, false, view.cols.toUInt(), view.rows.toUInt()).paneId }
+                            })
+                            DropdownMenuItem(text = { Text("Split down") }, onClick = {
+                                menu = false
+                                act { it.splitPane(pane, true, view.cols.toUInt(), view.rows.toUInt()).paneId }
+                            })
+                            DropdownMenuItem(text = { Text("Close pane") }, onClick = {
+                                menu = false
+                                scope.launch {
+                                    try {
+                                        conn?.ffi?.killPane(pane)
+                                    } catch (e: Exception) {
+                                        status = e.message
+                                    }
+                                    refresh()
+                                    val s = summary
+                                    if (s == null) {
+                                        onBack()
+                                        return@launch
+                                    }
+                                    paneId = s.activePane
+                                }
+                            })
+                        }
                     }
                 },
             )
@@ -130,35 +214,82 @@ fun TerminalScreen(app: ComlinkApp, hostId: String, sessionId: String, onBack: (
                 host?.let { app.connections.close(it.id) }
                 retry++
             }
-            status?.takeIf { link is io.github.jedipunkz.comlink.conn.LinkState.Connected || ended }?.let {
+            summary?.let { s ->
+                PaneBar(s, shown) { pane ->
+                    if (pane != shown) {
+                        paneId = pane
+                        act { it.selectPane(pane); null }
+                    }
+                }
+            }
+            status?.takeIf { link is LinkState.Connected || ended }?.let {
                 Text(
                     it,
                     color = if (ended) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
                 )
             }
-            AndroidView(factory = { view }, modifier = Modifier.weight(1f).fillMaxWidth())
-            ExtraKeys(view, ctrl, alt)
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                AndroidView(factory = { view }, modifier = Modifier.fillMaxSize())
+                pressAt?.let { at ->
+                    // A zero-size anchor at the press, so the menu opens there.
+                    Box(Modifier.offset { at }) {
+                        DropdownMenu(expanded = true, onDismissRequest = { pressAt = null }) {
+                            DropdownMenuItem(text = { Text("Paste") }, onClick = {
+                                pressAt = null
+                                paste()
+                            })
+                        }
+                    }
+                }
+            }
+            ExtraKeys(view, ctrl, alt, ime)
+        }
+    }
+}
+
+/**
+ * The session's panes, grouped by window; one is shown at a time
+ * (DESIGN.md §4.4). Labels: window name or number, then pane number.
+ */
+@Composable
+private fun PaneBar(session: SessionSummary, shown: String?, onSelect: (String) -> Unit) {
+    val many = session.windows.size > 1 || session.windows.any { it.panes.size > 1 }
+    if (!many) return
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp)) {
+        session.windows.forEachIndexed { w, window ->
+            val windowLabel = window.name ?: "${w + 1}"
+            window.panes.forEachIndexed { p, pane ->
+                val label = if (window.panes.size > 1) "$windowLabel.${p + 1}" else windowLabel
+                FilterChip(
+                    selected = pane.id == shown,
+                    onClick = { onSelect(pane.id) },
+                    label = { Text(if (pane.exited) "$label ✕" else label) },
+                    modifier = Modifier.padding(horizontal = 2.dp),
+                )
+            }
         }
     }
 }
 
 /** The extra key row (DESIGN.md §4.4). Ctrl and Alt apply to the next key. */
 @Composable
-private fun ExtraKeys(view: TerminalView, ctrl: Boolean, alt: Boolean) {
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+private fun ExtraKeys(view: TerminalView, ctrl: Boolean, alt: Boolean, ime: Boolean) {
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(4.dp)) {
         @Composable
         fun key(label: String, onClick: () -> Unit) =
             OutlinedButton(onClick = onClick, modifier = Modifier.padding(horizontal = 2.dp)) { Text(label) }
 
+        // Expressive toggle: the shape morphs when it turns on.
         @Composable
         fun toggle(label: String, on: Boolean, onClick: () -> Unit) =
-            if (on) {
-                FilledTonalButton(onClick = onClick, modifier = Modifier.padding(horizontal = 2.dp)) { Text(label) }
-            } else {
-                key(label, onClick)
+            ToggleButton(checked = on, onCheckedChange = { onClick() }, modifier = Modifier.padding(horizontal = 2.dp)) {
+                Text(label)
             }
 
+        // Direct key input (A) or IME input for Japanese (あ).
+        toggle(if (ime) "あ" else "A", ime) { view.toggleIme() }
         key("Esc") { view.sendKey(Key.Escape) }
         toggle("Ctrl", ctrl) { view.toggleCtrl() }
         toggle("Alt", alt) { view.toggleAlt() }

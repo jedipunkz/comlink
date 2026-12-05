@@ -6,6 +6,7 @@ use std::io::{Read, Write};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use comlink_core::proto::{ExitInfo, SplitDirection};
 use comlink_core::session::SessionEvent;
 use comlink_core::{HostClient, HostConfig, HostEvent, TerminalMode};
 use crossterm::terminal;
@@ -26,7 +27,7 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Cmd {
-    /// List sessions.
+    /// List sessions and their panes.
     #[command(alias = "ls")]
     List,
     /// Create a session and attach to it.
@@ -40,10 +41,51 @@ enum Cmd {
         #[arg(last = true)]
         command: Vec<String>,
     },
-    /// Attach to a session (detach with Ctrl-]).
-    Attach { session_id: String },
+    /// Attach to a session's active pane, or to --pane (detach with Ctrl-]).
+    Attach {
+        session_id: String,
+        #[arg(long)]
+        pane: Option<String>,
+    },
+    /// Add a window to a session and attach to it.
+    NewWindow {
+        session_id: String,
+        #[arg(long)]
+        name: Option<String>,
+        /// Create only; print the new pane's ID.
+        #[arg(long, short)]
+        detached: bool,
+        /// Program and arguments to run instead of the default shell.
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+    /// Split a pane (new pane on the right, or below with --down) and attach
+    /// to the new pane.
+    Split {
+        pane_id: String,
+        #[arg(long)]
+        down: bool,
+        /// Create only; print the new pane's ID.
+        #[arg(long, short)]
+        detached: bool,
+        /// Program and arguments to run instead of the default shell.
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
     /// Kill a session, or remove an exited one.
     Kill { session_id: String },
+    /// Kill a pane, or remove an exited one.
+    KillPane { pane_id: String },
+}
+
+fn status(exited: &Option<ExitInfo>) -> String {
+    match exited {
+        Some(e) => format!(
+            "exited ({})",
+            e.exit_code.map_or("?".into(), |c| c.to_string())
+        ),
+        None => "running".into(),
+    }
 }
 
 #[tokio::main]
@@ -74,21 +116,29 @@ async fn main() -> Result<()> {
                 "ID", "NAME", "SIZE", "CLIENTS"
             );
             for s in sessions {
-                let status = match s.exited {
-                    Some(e) => format!(
-                        "exited ({})",
-                        e.exit_code.map_or("?".into(), |c| c.to_string())
-                    ),
-                    None => "running".into(),
-                };
                 println!(
                     "{:<6} {:<16} {:>9} {:>8}  {}",
                     s.id,
-                    s.name.unwrap_or_else(|| "-".into()),
+                    s.name.as_deref().unwrap_or("-"),
                     format!("{}x{}", s.cols, s.rows),
                     s.attached_clients,
-                    status
+                    status(&s.exited)
                 );
+                let active = s.active_pane();
+                for w in &s.windows {
+                    for id in w.layout.panes() {
+                        let Some(p) = s.pane(id) else { continue };
+                        let mark = if Some(id) == active { "*" } else { " " };
+                        println!(
+                            "  {mark}pane {:<4} {:<12} {:>9} {:>8}  {}",
+                            p.id,
+                            format!("window {}", w.name.as_deref().unwrap_or(&w.id)),
+                            format!("{}x{}", p.cols, p.rows),
+                            p.attached_clients,
+                            status(&p.exited)
+                        );
+                    }
+                }
             }
         }
         Cmd::New {
@@ -102,18 +152,63 @@ async fn main() -> Result<()> {
             if detached {
                 println!("{}", s.id);
             } else {
-                attach(&host, s.id).await?;
+                attach(&host, s.id, None).await?;
             }
         }
-        Cmd::Attach { session_id } => {
+        Cmd::Attach { session_id, pane } => {
             // Fail before entering raw mode if there is no such session.
             let sessions = host.list_sessions().await?;
-            if !sessions.iter().any(|s| s.id == session_id) {
+            let Some(s) = sessions.iter().find(|s| s.id == session_id) else {
                 bail!("no session {session_id}");
+            };
+            if let Some(p) = &pane
+                && s.pane(p).is_none()
+            {
+                bail!("no pane {p} in session {session_id}");
             }
-            attach(&host, session_id).await?
+            attach(&host, session_id, pane).await?
+        }
+        Cmd::NewWindow {
+            session_id,
+            name,
+            detached,
+            command,
+        } => {
+            let (cols, rows) = term_size();
+            let command = (!command.is_empty()).then_some(command);
+            let (s, pane) = host
+                .create_window(&session_id, name, cols, rows, command)
+                .await?;
+            if detached {
+                println!("{pane}");
+            } else {
+                attach(&host, s.id, Some(pane)).await?;
+            }
+        }
+        Cmd::Split {
+            pane_id,
+            down,
+            detached,
+            command,
+        } => {
+            let (cols, rows) = term_size();
+            let command = (!command.is_empty()).then_some(command);
+            let direction = if down {
+                SplitDirection::Down
+            } else {
+                SplitDirection::Right
+            };
+            let (s, pane) = host
+                .split_pane(&pane_id, direction, cols, rows, command)
+                .await?;
+            if detached {
+                println!("{pane}");
+            } else {
+                attach(&host, s.id, Some(pane)).await?;
+            }
         }
         Cmd::Kill { session_id } => host.kill_session(&session_id).await?,
+        Cmd::KillPane { pane_id } => host.kill_pane(&pane_id).await?,
     }
     Ok(())
 }
@@ -150,10 +245,11 @@ fn set_title(out: &mut impl Write, title: &str) {
     let _ = write!(out, "\x1b]0;{title}\x07");
 }
 
-async fn attach(host: &HostClient, session_id: String) -> Result<()> {
+async fn attach(host: &HostClient, session_id: String, pane: Option<String>) -> Result<()> {
     let (cols, rows) = term_size();
     // The local terminal renders; no client-side emulation needed.
-    let (handle, mut events) = host.attach(session_id.clone(), cols, rows, TerminalMode::Raw);
+    let (handle, mut events) =
+        host.attach_pane(session_id.clone(), pane, cols, rows, TerminalMode::Raw);
 
     let guard = RawGuard::enable()?;
 
@@ -208,7 +304,7 @@ async fn attach(host: &HostClient, session_id: String) -> Result<()> {
                         out.flush()?;
                     }
                     SessionEvent::Exited { exit_code } => {
-                        break format!("session exited (code {})", exit_code.map_or("?".into(), |c| c.to_string()));
+                        break format!("pane exited (code {})", exit_code.map_or("?".into(), |c| c.to_string()));
                     }
                     SessionEvent::Fatal(msg) => break format!("error: {msg}"),
                 }

@@ -1,7 +1,7 @@
-//! One task per session that owns its state (DESIGN.md §5).
+//! One task per pane that owns its state (DESIGN.md §4.2, §5).
 //!
-//! The actor is the only code that touches a session's [`SessionCore`] and
-//! [`PtyBackend`]. Everything else holds a cheap [`SessionHandle`] and talks
+//! The actor is the only code that touches a pane's [`PaneCore`] and
+//! [`PtyBackend`]. Everything else holds a cheap [`PaneHandle`] and talks
 //! to it with messages, so no lock is held while PTY output is processed,
 //! snapshots are built or clients are slow.
 //!
@@ -15,14 +15,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use comlink_proto::{ExitInfo, ResumeMode, SessionId, SessionInfo};
+use comlink_proto::{ExitInfo, PaneId, ResumeMode};
 use nix::sys::signal::Signal;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep_until};
 
-use super::core::{Resume, SessionCore};
+use super::core::{PaneCore, Resume};
 use super::now_secs;
-use super::pty::{InputError, InputSender, PtyBackend, PtyEvent};
+use super::pty::{InputError, InputSender, PtyBackend, PtyEvent, in_session, process_cwd};
+use crate::state::SavedPane;
+use crate::term::ResumeRequest;
 
 /// Events queued per subscriber before it is marked stale.
 pub const SUB_QUEUE: usize = 256;
@@ -62,7 +64,7 @@ pub struct Attachment {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("session task has stopped")]
+#[error("pane task has stopped")]
 pub struct Gone;
 
 enum Cmd {
@@ -80,8 +82,24 @@ enum Cmd {
         reply: oneshot::Sender<()>,
     },
     Info {
-        reply: oneshot::Sender<SessionInfo>,
+        reply: oneshot::Sender<PaneStatus>,
     },
+    /// State to save; `None` if nothing changed since the last save and
+    /// `force` is false.
+    Save {
+        force: bool,
+        reply: oneshot::Sender<Option<SavedPane>>,
+    },
+}
+
+/// What a pane reports about itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneStatus {
+    pub cols: u16,
+    pub rows: u16,
+    pub attached_clients: u32,
+    pub last_active: u64,
+    pub exited: Option<ExitInfo>,
 }
 
 /// Values readable without a round trip to the actor.
@@ -94,29 +112,36 @@ struct Status {
 }
 
 struct Inner {
-    id: SessionId,
+    id: PaneId,
+    /// Main process (session leader of the PTY).
+    pid: Option<i32>,
     cmd: mpsc::Sender<Cmd>,
     input: InputSender,
     status: Arc<Status>,
 }
 
-/// Cheap, cloneable reference to a session. The actor stops when the last
+/// Cheap, cloneable reference to a pane. The actor stops when the last
 /// handle is dropped.
 #[derive(Clone)]
-pub struct SessionHandle {
+pub struct PaneHandle {
     inner: Arc<Inner>,
 }
 
-impl SessionHandle {
-    pub fn id(&self) -> &SessionId {
+impl PaneHandle {
+    pub fn id(&self) -> &PaneId {
         &self.inner.id
+    }
+
+    /// Working directory of the main process, where known.
+    pub fn cwd(&self) -> Option<std::path::PathBuf> {
+        self.inner.pid.and_then(process_cwd)
     }
 
     pub fn is_exited(&self) -> bool {
         self.inner.status.exited.load(Ordering::Acquire)
     }
 
-    /// Unix seconds at which the session exited.
+    /// Unix seconds at which the pane exited.
     pub fn exited_at(&self) -> Option<u64> {
         match self.inner.status.exited_at.load(Ordering::Acquire) {
             0 => None,
@@ -142,8 +167,8 @@ impl SessionHandle {
         rx.await.map_err(|_| Gone)
     }
 
-    /// Subscribe from `last_offset` (see [`SessionCore::resume`]), resizing
-    /// the session to the client's size first.
+    /// Subscribe from `last_offset` (see [`PaneCore::resume`]), resizing
+    /// the pane to the client's size first.
     pub async fn attach(
         &self,
         last_offset: Option<u64>,
@@ -167,40 +192,59 @@ impl SessionHandle {
             .map_err(|_| Gone)
     }
 
-    /// Terminate every process of the session, escalating from SIGHUP to
-    /// SIGKILL. Resolves once the session has exited (or escalation gave up).
+    /// Terminate every process of the pane, escalating from SIGHUP to
+    /// SIGKILL. Resolves once the pane has exited (or escalation gave up).
     pub async fn kill(&self) -> Result<(), Gone> {
         self.call(|reply| Cmd::Kill { reply }).await
     }
 
-    pub async fn info(&self) -> Result<SessionInfo, Gone> {
+    pub async fn info(&self) -> Result<PaneStatus, Gone> {
         self.call(|reply| Cmd::Info { reply }).await
+    }
+
+    /// The pane's state for saving (DESIGN.md §5.6.2), or `None` if it has
+    /// not changed since the last call and `force` is false.
+    pub async fn save(&self, force: bool) -> Result<Option<SavedPane>, Gone> {
+        self.call(|reply| Cmd::Save { force, reply }).await
     }
 }
 
-/// Session metadata fixed at creation.
+/// Pane metadata fixed at creation.
 pub struct Meta {
-    pub id: SessionId,
-    pub name: Option<String>,
+    pub id: PaneId,
+    /// Unix seconds.
     pub created_at: u64,
+    /// Main process, if one was started.
+    pub pid: Option<i32>,
+    /// Set for a pane restored as exited: the saved exit and its time.
+    pub exited: Option<(ExitInfo, u64)>,
 }
 
 /// Start the actor on the current tokio runtime.
 pub fn start(
     meta: Meta,
-    core: SessionCore,
+    core: PaneCore,
     pty: Box<dyn PtyBackend>,
     events: mpsc::Receiver<PtyEvent>,
     input: InputSender,
-) -> SessionHandle {
+) -> PaneHandle {
     let (cmd_tx, cmd_rx) = mpsc::channel(CMD_QUEUE);
     let status = Arc::new(Status::default());
     status.last_active.store(meta.created_at, Ordering::Relaxed);
-    let handle = SessionHandle {
+    let mut exited = None;
+    let mut child_exit = None;
+    if let Some((exit, at)) = meta.exited.clone() {
+        status.exited_at.store(at.max(1), Ordering::Release);
+        status.exited.store(true, Ordering::Release);
+        child_exit = Some((exit.exit_code, Instant::now()));
+        exited = Some(exit);
+    }
+    let handle = PaneHandle {
         inner: Arc::new(Inner {
             id: meta.id.clone(),
+            pid: meta.pid,
             cmd: cmd_tx,
-            input,
+            input: input.clone(),
             status: Arc::clone(&status),
         }),
     };
@@ -210,10 +254,13 @@ pub fn start(
         pty,
         status,
         subs: Vec::new(),
-        exited: None,
-        child_exit: None,
+        exited,
+        child_exit,
         eof: false,
         kill: None,
+        resume: None,
+        dirty: true,
+        input,
     };
     tokio::spawn(actor.run(cmd_rx, events));
     handle
@@ -244,7 +291,7 @@ struct KillState {
 
 struct Actor {
     meta: Meta,
-    core: SessionCore,
+    core: PaneCore,
     pty: Box<dyn PtyBackend>,
     status: Arc<Status>,
     subs: Vec<Sub>,
@@ -253,6 +300,12 @@ struct Actor {
     child_exit: Option<(Option<u32>, Instant)>,
     eof: bool,
     kill: Option<KillState>,
+    /// Latest resume registration (DESIGN.md §5.7).
+    resume: Option<ResumeRequest>,
+    /// Changed since the last save.
+    dirty: bool,
+    /// The program's input, for answers to terminal queries.
+    input: InputSender,
 }
 
 impl Actor {
@@ -283,7 +336,7 @@ impl Actor {
                 }
             }
         }
-        tracing::debug!(session = %self.meta.id, "session task stopped");
+        tracing::debug!(pane = %self.meta.id, "pane task stopped");
     }
 
     fn next_deadline(&self) -> Option<Instant> {
@@ -319,6 +372,49 @@ impl Actor {
             Cmd::Info { reply } => {
                 let _ = reply.send(self.info());
             }
+            Cmd::Save { force, reply } => {
+                let saved = (force || self.dirty).then(|| self.saved());
+                self.dirty = false;
+                let _ = reply.send(saved);
+            }
+        }
+    }
+
+    /// The resume command and its working directory, if the process that
+    /// registered it still runs in this pane.
+    fn valid_resume(&self) -> Option<(&str, Option<std::path::PathBuf>)> {
+        let r = self.resume.as_ref()?;
+        let leader = self.meta.pid?;
+        if self.exited.is_some() || !in_session(r.pid, leader) {
+            return None;
+        }
+        Some((&r.command, process_cwd(r.pid)))
+    }
+
+    fn saved(&mut self) -> SavedPane {
+        use std::os::unix::ffi::OsStrExt;
+        let (resume, cwd) = match self.valid_resume() {
+            Some((cmd, cwd)) => (Some(cmd.to_string()), cwd),
+            None => (None, None),
+        };
+        let cwd = cwd.or_else(|| {
+            self.exited
+                .is_none()
+                .then(|| self.meta.pid.and_then(process_cwd))
+                .flatten()
+        });
+        let (cols, rows) = self.core.size();
+        SavedPane {
+            cols,
+            rows,
+            cwd: cwd.map(|p| p.as_os_str().as_bytes().to_vec()),
+            resume,
+            exited: self.exited.clone(),
+            exited_at: match self.status.exited_at.load(Ordering::Acquire) {
+                0 => None,
+                t => Some(t),
+            },
+            screen: self.core.snapshot().data,
         }
     }
 
@@ -326,6 +422,17 @@ impl Actor {
         match ev {
             PtyEvent::Output(bytes) => {
                 let offset = self.core.push(&bytes);
+                self.dirty = true;
+                if let Some(r) = self.core.take_resume() {
+                    tracing::debug!(pane = %self.meta.id, pid = r.pid, "resume registration");
+                    self.resume = (!r.command.is_empty()).then_some(r);
+                }
+                let replies = self.core.take_replies();
+                if !replies.is_empty()
+                    && let Err(e) = self.input.send(Bytes::from(replies))
+                {
+                    tracing::debug!(pane = %self.meta.id, error = %e, "terminal query not answered");
+                }
                 self.status.last_active.store(now_secs(), Ordering::Relaxed);
                 self.fan_out(offset, &bytes);
             }
@@ -370,23 +477,21 @@ impl Actor {
         if !self.core.resize(cols, rows) || self.exited.is_some() {
             return;
         }
+        self.dirty = true;
         let (cols, rows) = self.core.size();
         if let Err(e) = self.pty.resize(cols, rows) {
-            tracing::warn!(session = %self.meta.id, error = %e, "resize failed");
+            tracing::warn!(pane = %self.meta.id, error = %e, "resize failed");
         }
     }
 
-    fn info(&mut self) -> SessionInfo {
+    fn info(&mut self) -> PaneStatus {
         self.subs.retain(|s| !s.tx.is_closed());
         let (cols, rows) = self.core.size();
-        SessionInfo {
-            id: self.meta.id.clone(),
-            name: self.meta.name.clone(),
-            created_at: self.meta.created_at,
-            last_active: self.status.last_active.load(Ordering::Relaxed),
+        PaneStatus {
             cols,
             rows,
             attached_clients: self.subs.len() as u32,
+            last_active: self.status.last_active.load(Ordering::Relaxed),
             exited: self.exited.clone(),
         }
     }
@@ -406,7 +511,7 @@ impl Actor {
             match s.tx.try_send(ev) {
                 Ok(()) => s.next = end,
                 Err(mpsc::error::TrySendError::Full(_)) => {
-                    tracing::debug!(session = %self.meta.id, "subscriber lagging; will resync");
+                    tracing::debug!(pane = %self.meta.id, "subscriber lagging; will resync");
                     s.stale = true;
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {}
@@ -440,7 +545,7 @@ impl Actor {
         }
     }
 
-    /// Declare the session exited once the main process is gone and its
+    /// Declare the pane exited once the main process is gone and its
     /// output has been drained (EOF) or the grace period is over.
     fn maybe_finish(&mut self) {
         let Some((code, grace)) = self.child_exit else {
@@ -449,8 +554,9 @@ impl Actor {
         if self.exited.is_some() || !(self.eof || Instant::now() >= grace) {
             return;
         }
-        tracing::info!(session = %self.meta.id, exit_code = ?code, "session exited");
+        tracing::info!(pane = %self.meta.id, exit_code = ?code, "pane exited");
         self.exited = Some(ExitInfo { exit_code: code });
+        self.dirty = true;
         self.status.exited_at.store(now_secs(), Ordering::Release);
         self.status.exited.store(true, Ordering::Release);
         for s in &mut self.subs {
@@ -476,7 +582,7 @@ impl Actor {
             k.waiters.push(reply);
             return;
         }
-        tracing::info!(session = %self.meta.id, "killing session");
+        tracing::info!(pane = %self.meta.id, "killing pane");
         self.signal(Signal::SIGHUP);
         self.kill = Some(KillState {
             stage: KillStage::Hup,
@@ -496,7 +602,7 @@ impl Actor {
             KillStage::Kill => (None, KillStage::Kill, Duration::ZERO),
         };
         let Some(sig) = sig else {
-            tracing::warn!(session = %self.meta.id, "session did not exit after SIGKILL");
+            tracing::warn!(pane = %self.meta.id, "pane did not exit after SIGKILL");
             if let Some(k) = self.kill.take() {
                 for w in k.waiters {
                     let _ = w.send(());
@@ -506,7 +612,7 @@ impl Actor {
         };
         k.stage = next;
         k.deadline = Instant::now() + wait;
-        tracing::info!(session = %self.meta.id, ?sig, "escalating kill");
+        tracing::info!(pane = %self.meta.id, ?sig, "escalating kill");
         self.signal(sig);
     }
 
@@ -547,7 +653,7 @@ mod tests {
     }
 
     struct Fixture {
-        handle: SessionHandle,
+        handle: PaneHandle,
         pty: mpsc::Sender<PtyEvent>,
         input: InputReceiver,
         signals: Arc<Mutex<Vec<Signal>>>,
@@ -562,10 +668,11 @@ mod tests {
         let handle = start(
             Meta {
                 id: "1".into(),
-                name: None,
                 created_at: 1,
+                pid: None,
+                exited: None,
             },
-            SessionCore::new(80, 24, ring, 10),
+            PaneCore::new(80, 24, ring, 10),
             Box::new(FakePty {
                 signals: Arc::clone(&signals),
                 sizes: Arc::clone(&sizes),
@@ -716,6 +823,51 @@ mod tests {
         f.pty.send(PtyEvent::Eof).await.unwrap();
         kill.await.unwrap().unwrap();
         assert!(f.handle.is_exited());
+    }
+
+    #[tokio::test]
+    async fn save_reports_changes_only() {
+        let f = fixture(1024);
+        output(&f, b"saved text").await;
+        settle(&f).await;
+        let saved = f.handle.save(false).await.unwrap().expect("dirty");
+        assert!(String::from_utf8_lossy(&saved.screen).contains("saved text"));
+        assert_eq!((saved.cols, saved.rows), (80, 24));
+        assert_eq!(saved.exited, None);
+        assert_eq!(f.handle.save(false).await.unwrap(), None);
+        assert!(f.handle.save(true).await.unwrap().is_some());
+        output(&f, b"!").await;
+        settle(&f).await;
+        assert!(f.handle.save(false).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn restored_exited_pane_reports_its_exit() {
+        let (_tx, rx) = mpsc::channel(1);
+        let (input, _input_rx) = input_channel(8);
+        let h = start(
+            Meta {
+                id: "7".into(),
+                created_at: 1,
+                pid: None,
+                exited: Some((ExitInfo { exit_code: Some(4) }, 1234)),
+            },
+            PaneCore::new(80, 24, 64, 10),
+            Box::new(crate::session::pty::NoPty),
+            rx,
+            input,
+        );
+        assert!(h.is_exited());
+        assert_eq!(h.exited_at(), Some(1234));
+        let mut a = h.attach(None, 80, 24).await.unwrap();
+        assert!(matches!(next(&mut a.events).await, SubEvent::Resume(_)));
+        assert_eq!(
+            next(&mut a.events).await,
+            SubEvent::Exited { exit_code: Some(4) }
+        );
+        h.kill().await.unwrap();
+        let saved = h.save(true).await.unwrap().unwrap();
+        assert_eq!(saved.exited_at, Some(1234));
     }
 
     #[tokio::test]

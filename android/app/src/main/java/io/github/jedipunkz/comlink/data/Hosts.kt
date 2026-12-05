@@ -10,6 +10,10 @@ import java.util.UUID
 const val DEFAULT_PORT = 22
 const val DEFAULT_AGENT_COMMAND = "comlink-agent bridge"
 
+/** [Host.keyId] values other than an imported key's ID. */
+const val DEVICE_KEY = "device"
+const val NO_KEY = ""
+
 data class Host(
     val id: String = UUID.randomUUID().toString(),
     val label: String,
@@ -17,6 +21,10 @@ data class Host(
     val port: Int = DEFAULT_PORT,
     val user: String,
     val agentCommand: String = DEFAULT_AGENT_COMMAND,
+    /** [DEVICE_KEY], [NO_KEY] or an [ImportedKey] ID. Tried before the password. */
+    val keyId: String = DEVICE_KEY,
+    /** Password, sealed with [Sealer]; null if none. */
+    val sealedPassword: String? = null,
 ) {
     val title: String get() = label.ifBlank { "$user@$hostname" }
 
@@ -27,6 +35,8 @@ data class Host(
         .put("port", port)
         .put("user", user)
         .put("agentCommand", agentCommand)
+        .put("keyId", keyId)
+        .put("sealedPassword", sealedPassword)
 
     companion object {
         fun fromJson(o: JSONObject) = Host(
@@ -36,6 +46,8 @@ data class Host(
             port = o.optInt("port", DEFAULT_PORT),
             user = o.getString("user"),
             agentCommand = o.optString("agentCommand", DEFAULT_AGENT_COMMAND),
+            keyId = o.optString("keyId", DEVICE_KEY),
+            sealedPassword = if (o.has("sealedPassword")) o.getString("sealedPassword") else null,
         )
     }
 }

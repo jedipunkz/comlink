@@ -12,11 +12,16 @@ pub struct RingBuffer {
 
 impl RingBuffer {
     pub fn new(capacity: usize) -> Self {
+        Self::starting_at(capacity, 0)
+    }
+
+    /// An empty buffer whose first byte will have offset `start`.
+    pub fn starting_at(capacity: usize, start: u64) -> Self {
         assert!(capacity > 0, "ring buffer capacity must be > 0");
         Self {
             buf: VecDeque::with_capacity(capacity.min(1 << 20)),
             capacity,
-            start: 0,
+            start,
         }
     }
 

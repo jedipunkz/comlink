@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::session::{
-    INPUT_BUDGET, InputError, ManagerError, Resume, SessionHandle, SessionManager, SpawnRequest,
+    INPUT_BUDGET, InputError, ManagerError, PaneHandle, Resume, SessionManager, SpawnRequest,
     SubEvent,
 };
 
@@ -83,9 +83,9 @@ impl Drop for Forwarder {
     }
 }
 
-/// An attachment of this connection to a session.
+/// An attachment of this connection to a pane.
 struct Channel {
-    session: SessionHandle,
+    pane: PaneHandle,
     _forwarder: Forwarder,
 }
 
@@ -94,7 +94,17 @@ fn err(code: ErrorCode, message: impl Into<String>) -> ErrorBody {
 }
 
 fn gone() -> ErrorBody {
-    err(ErrorCode::SessionNotFound, "session is gone")
+    err(ErrorCode::PaneNotFound, "pane is gone")
+}
+
+fn manager_err(e: ManagerError) -> ErrorBody {
+    let code = match &e {
+        ManagerError::TooManyPanes(_) => ErrorCode::TooManyPanes,
+        ManagerError::Spawn(_) => ErrorCode::SpawnFailed,
+        ManagerError::SessionNotFound(_) => ErrorCode::SessionNotFound,
+        ManagerError::PaneNotFound(_) => ErrorCode::PaneNotFound,
+    };
+    err(code, e.to_string())
 }
 
 /// Serve one client over any byte stream (Unix socket, test pipe).
@@ -172,7 +182,7 @@ where
 }
 
 /// Per-connection state. Messages are handled in order; nothing here waits
-/// on a session's program (input is queued without blocking, kills finish in
+/// on a pane's program (input is queued without blocking, kills finish in
 /// the background), so pings and other channels are never held up.
 struct Connection {
     manager: Arc<SessionManager>,
@@ -188,12 +198,6 @@ struct Connection {
 impl Connection {
     async fn send(&self, msg: ServerMsg) {
         let _ = self.out.send(msg).await;
-    }
-
-    fn session(&self, id: &str) -> Result<SessionHandle, ErrorBody> {
-        self.manager
-            .get(id)
-            .ok_or_else(|| err(ErrorCode::SessionNotFound, format!("no session {id}")))
     }
 
     fn channel(&self, ch: ChannelId) -> Result<&Channel, ErrorBody> {
@@ -227,7 +231,7 @@ impl Connection {
             ClientMsg::Input { ch, bytes } => self.input(ch, bytes).map_err(|e| (ch, e)),
             ClientMsg::Resize { ch, cols, rows } => match self.channel(ch) {
                 Err(e) => Err((ch, e)),
-                Ok(c) => c.session.resize(cols, rows).await.map_err(|_| (ch, gone())),
+                Ok(c) => c.pane.resize(cols, rows).await.map_err(|_| (ch, gone())),
             },
             ClientMsg::Ack { ch, offset } => {
                 tracing::trace!(ch, offset, "ack");
@@ -298,8 +302,9 @@ impl Connection {
                 rows,
                 command,
                 env,
-            } => {
-                self.create(SpawnRequest {
+            } => self
+                .manager
+                .create_session(SpawnRequest {
                     name,
                     cols,
                     rows,
@@ -307,16 +312,68 @@ impl Connection {
                     env,
                 })
                 .await
-            }
+                .map(|session| Reply::SessionCreated { session })
+                .map_err(manager_err),
+            Request::CreateWindow {
+                session_id,
+                name,
+                cols,
+                rows,
+                command,
+                env,
+            } => self
+                .manager
+                .create_window(
+                    &session_id,
+                    SpawnRequest {
+                        name,
+                        cols,
+                        rows,
+                        command,
+                        env,
+                    },
+                )
+                .await
+                .map(|(session, pane_id)| Reply::PaneCreated { session, pane_id })
+                .map_err(manager_err),
+            Request::SplitPane {
+                pane_id,
+                direction,
+                cols,
+                rows,
+                command,
+                env,
+            } => self
+                .manager
+                .split_pane(
+                    &pane_id,
+                    direction,
+                    SpawnRequest {
+                        name: None,
+                        cols,
+                        rows,
+                        command,
+                        env,
+                    },
+                )
+                .await
+                .map(|(session, pane_id)| Reply::PaneCreated { session, pane_id })
+                .map_err(manager_err),
+            Request::SelectPane { pane_id } => self
+                .manager
+                .select_pane(&pane_id)
+                .map(|()| Reply::PaneSelected)
+                .map_err(manager_err),
             Request::Attach {
                 session_id,
+                pane_id,
                 last_offset,
                 cols,
                 rows,
-            } => match self.session(&session_id) {
-                Err(e) => Err(e),
-                Ok(s) => {
-                    self.attach(id, s, last_offset, cols, rows).await;
+            } => match self.manager.pane(&session_id, pane_id.as_deref()) {
+                Err(e) => Err(manager_err(e)),
+                Ok(p) => {
+                    self.attach(id, p, last_offset, cols, rows).await;
                     return;
                 }
             },
@@ -327,13 +384,28 @@ impl Connection {
                     None => Err(err(ErrorCode::UnknownChannel, format!("no channel {ch}"))),
                 }
             }
-            Request::KillSession { session_id } => match self.session(&session_id) {
-                Err(e) => Err(e),
-                Ok(s) => {
-                    self.kill(id, s);
-                    return;
-                }
-            },
+            Request::KillPane { pane_id } => {
+                let manager = Arc::clone(&self.manager);
+                self.in_background(id, async move {
+                    manager
+                        .kill_pane(&pane_id)
+                        .await
+                        .map(|()| Reply::PaneKilled)
+                        .map_err(manager_err)
+                });
+                return;
+            }
+            Request::KillSession { session_id } => {
+                let manager = Arc::clone(&self.manager);
+                self.in_background(id, async move {
+                    manager
+                        .kill_session(&session_id)
+                        .await
+                        .map(|()| Reply::SessionKilled)
+                        .map_err(manager_err)
+                });
+                return;
+            }
         };
         self.send(ServerMsg::Response { id, result }).await;
     }
@@ -348,8 +420,8 @@ impl Connection {
                 ),
             ));
         }
-        let session = &self.channel(ch)?.session;
-        match session.write_input(Bytes::from(bytes)) {
+        let pane = &self.channel(ch)?.pane;
+        match pane.write_input(Bytes::from(bytes)) {
             Ok(()) => {
                 self.overflowed.remove(&ch);
                 Ok(())
@@ -358,43 +430,23 @@ impl Connection {
             Err(InputError::Full) => {
                 Err(err(ErrorCode::InputOverflow, InputError::Full.to_string()))
             }
-            Err(InputError::Closed) => Err(err(ErrorCode::SessionExited, "session has exited")),
+            Err(InputError::Closed) => Err(err(ErrorCode::SessionExited, "pane has exited")),
         }
     }
 
-    async fn create(&self, req: SpawnRequest) -> Result<Reply, ErrorBody> {
-        let handle = match self.manager.create(req).await {
-            Ok(h) => h,
-            Err(e @ ManagerError::TooManySessions(_)) => {
-                return Err(err(ErrorCode::TooManySessions, e.to_string()));
-            }
-            Err(e) => return Err(err(ErrorCode::SpawnFailed, e.to_string())),
-        };
-        match handle.info().await {
-            Ok(session) => Ok(Reply::SessionCreated { session }),
-            Err(_) => Err(gone()),
-        }
-    }
-
-    /// Kill in the background: escalation can take seconds. The session stays
-    /// listed until it has exited; the response is sent then. Channels
-    /// attached to it receive `Exited` as usual.
-    fn kill(&self, id: RequestId, session: SessionHandle) {
-        let manager = Arc::clone(&self.manager);
+    /// Answer request `id` from a task: kills take seconds (escalation),
+    /// and other messages must not wait for them. Panes stay listed until
+    /// they have exited; channels attached to them receive `Exited` as
+    /// usual.
+    fn in_background(
+        &self,
+        id: RequestId,
+        f: impl std::future::Future<Output = Result<Reply, ErrorBody>> + Send + 'static,
+    ) {
         let out = self.out.clone();
         tokio::spawn(async move {
-            let session_id = session.id().clone();
-            let _ = session.kill().await;
-            if !session.is_exited() {
-                tracing::warn!(session = %session_id, "processes survived SIGKILL; removing anyway");
-            }
-            manager.remove(&session_id);
-            let _ = out
-                .send(ServerMsg::Response {
-                    id,
-                    result: Ok(Reply::SessionKilled),
-                })
-                .await;
+            let result = f.await;
+            let _ = out.send(ServerMsg::Response { id, result }).await;
         });
     }
 
@@ -403,12 +455,12 @@ impl Connection {
     async fn attach(
         &mut self,
         id: RequestId,
-        session: SessionHandle,
+        pane: PaneHandle,
         last_offset: Option<u64>,
         cols: u16,
         rows: u16,
     ) {
-        let Ok(attachment) = session.attach(last_offset, cols, rows).await else {
+        let Ok(attachment) = pane.attach(last_offset, cols, rows).await else {
             self.send(ServerMsg::Response {
                 id,
                 result: Err(gone()),
@@ -422,6 +474,7 @@ impl Connection {
             id,
             result: Ok(Reply::Attached {
                 ch,
+                pane_id: pane.id().clone(),
                 mode: attachment.mode,
             }),
         })
@@ -430,14 +483,14 @@ impl Connection {
         self.channels.insert(
             ch,
             Channel {
-                session,
+                pane,
                 _forwarder: Forwarder(task),
             },
         );
     }
 }
 
-/// Relay a subscription to the client until the session exits or the
+/// Relay a subscription to the client until the pane exits or the
 /// connection goes away.
 async fn forward(
     ch: ChannelId,

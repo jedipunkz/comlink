@@ -22,6 +22,10 @@ class KeyEncoderTest {
         assertEquals("\u001b[24~", s(KeyEncoder.key(Key.F12)))
         assertEquals("\u001b[Z", s(KeyEncoder.key(Key.Tab, Modifiers(shift = true))))
         assertEquals("\r", s(KeyEncoder.key(Key.Enter)))
+        assertEquals("\u001b[13;5u", s(KeyEncoder.key(Key.Enter, Modifiers(ctrl = true))))
+        assertEquals("\u001b[13;2u", s(KeyEncoder.key(Key.Enter, Modifiers(shift = true))))
+        assertEquals("\u001b\r", s(KeyEncoder.key(Key.Enter, Modifiers(alt = true))))
+        assertEquals("\u001b[13;5u", s(KeyEncoder.text("\n", Modifiers(ctrl = true))))
         assertEquals("\u007f", s(KeyEncoder.key(Key.Backspace)))
         assertEquals("\u001b\u007f", s(KeyEncoder.key(Key.Backspace, Modifiers(alt = true))))
     }
@@ -55,5 +59,15 @@ class PaletteTest {
         assertEquals(0xFF080808.toInt(), Palette.indexed(232))
         assertEquals(0xFFEEEEEE.toInt(), Palette.indexed(255))
         assertEquals(0xFFCD0000.toInt(), Palette.indexed(1))
+    }
+}
+
+class WheelTest {
+    @Test
+    fun sgrAndX10Forms() {
+        assertEquals("\u001b[<64;3;5M", String(Wheel.encode(up = true, col = 2, row = 4, sgr = true), Charsets.UTF_8))
+        assertEquals("\u001b[<65;1;1M", String(Wheel.encode(up = false, col = 0, row = 0, sgr = true), Charsets.UTF_8))
+        val x10 = Wheel.encode(up = true, col = 2, row = 300, sgr = false)
+        assertEquals(listOf(0x1b, '['.code, 'M'.code, 96, 35, 255), x10.map { it.toInt() and 0xFF })
     }
 }

@@ -20,7 +20,7 @@ async fn start_agent() -> Agent {
         shell: PathBuf::from("/bin/sh"),
         scrollback_bytes: 1 << 20,
         snapshot_scrollback_lines: 100,
-        max_sessions: 4,
+        max_panes: 4,
     }));
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("daemon.sock");
@@ -126,6 +126,7 @@ async fn input_flood_to_a_program_not_reading_does_not_stall_the_connection() {
     let ch = match c
         .request(Request::Attach {
             session_id: id.clone(),
+            pane_id: None,
             last_offset: None,
             cols: 80,
             rows: 24,

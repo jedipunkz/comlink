@@ -12,6 +12,8 @@ clap = { version = "4.6.10", features = ["derive"] }
 comlink-proto = { version = "0.1.0", path = "../comlink-proto", features = ["io"] }
 nix = { version = "0.32.0", features = ["signal", "user", "fs", "process", "socket"] }
 portable-pty = "0.9.0"
+postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
+serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["full"] }
 tracing = "0.1.44"

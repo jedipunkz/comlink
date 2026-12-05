@@ -48,7 +48,7 @@ async fn sessions_through_the_bindings() {
         shell: "/bin/sh".into(),
         scrollback_bytes: 1 << 20,
         snapshot_scrollback_lines: 100,
-        max_sessions: 4,
+        max_panes: 4,
     }));
     tokio::spawn(serve(
         tokio::net::UnixListener::bind(&sock).unwrap(),
@@ -68,7 +68,7 @@ async fn sessions_through_the_bindings() {
     assert_eq!(host.list_sessions().await.unwrap().len(), 1);
 
     let (listener, events) = collector();
-    let session = host.attach(created.id.clone(), 40, 10, listener);
+    let session = host.attach(created.id.clone(), None, 40, 10, listener);
     wait_for(&events, |e| matches!(e, SessionStatus::Connected { .. }));
     session.input(b"echo ffi_$((6*7))\n".to_vec());
 
@@ -82,6 +82,28 @@ async fn sessions_through_the_bindings() {
         assert_eq!((frame.cols, frame.rows), (40, 10));
         screen = session.screen_text();
     }
+
+    // Panes: a split and a window, listed in layout order.
+    let first = created.active_pane.clone().unwrap();
+    let split = host.split_pane(first.clone(), true, 40, 5).await.unwrap();
+    assert_eq!(split.session.active_pane.as_ref(), Some(&split.pane_id));
+    let ids: Vec<&str> = split.session.windows[0]
+        .panes
+        .iter()
+        .map(|p| p.id.as_str())
+        .collect();
+    assert_eq!(ids, [first.as_str(), split.pane_id.as_str()]);
+    let window = host
+        .create_window(created.id.clone(), Some("w2".into()), 40, 10)
+        .await
+        .unwrap();
+    assert_eq!(window.session.windows.len(), 2);
+    assert_eq!(window.session.active_window, window.session.windows[1].id);
+    host.select_pane(first.clone()).await.unwrap();
+    let listed = host.list_sessions().await.unwrap();
+    assert_eq!(listed[0].active_pane.as_ref(), Some(&first));
+    host.kill_pane(window.pane_id.clone()).await.unwrap();
+    assert_eq!(host.list_sessions().await.unwrap()[0].windows.len(), 1);
 
     host.kill_session(created.id.clone()).await.unwrap();
     wait_for(&events, |e| matches!(e, SessionStatus::Exited { .. }));
@@ -105,7 +127,8 @@ fn ssh_settings_are_validated_before_connecting() {
         port,
         user: "me".into(),
         agent_command: "comlink-agent bridge".into(),
-        private_key_openssh: key.into(),
+        private_key_openssh: Some(key.into()),
+        password: None,
         known_hosts_path: "/nonexistent/known_hosts".into(),
     };
     let connect = |s| ComlinkHost::connect(s, Arc::new(Never), collector().0).err();
@@ -120,5 +143,13 @@ fn ssh_settings_are_validated_before_connecting() {
     assert!(matches!(
         connect(settings(22, "garbage")),
         Some(comlink_ffi::ComlinkError::InvalidKey(_))
+    ));
+    let neither = comlink_ffi::HostSettings {
+        private_key_openssh: None,
+        ..settings(22, "")
+    };
+    assert!(matches!(
+        connect(neither),
+        Some(comlink_ffi::ComlinkError::InvalidSettings(_))
     ));
 }
