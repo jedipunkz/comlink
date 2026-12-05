@@ -28,6 +28,24 @@ pub fn clamp_size(cols: u16, rows: u16) -> (u16, u16) {
     (cols.clamp(1, MAX_COLS), rows.clamp(1, MAX_ROWS))
 }
 
+/// Feature (see [`ClientMsg::Hello`]) for [`Request::RenameSession`]. A
+/// client sends that request only to agents that enabled the feature;
+/// older agents cannot decode it.
+pub const FEATURE_RENAME_SESSION: &str = "rename_session";
+
+/// Longest session name the agent keeps, in characters.
+pub const MAX_NAME_CHARS: usize = 64;
+
+/// A session name as stored: control characters (which could inject
+/// escape sequences where names are printed) removed, trimmed, at most
+/// [`MAX_NAME_CHARS`] characters. Blank → `None`.
+pub fn normalize_name(name: Option<&str>) -> Option<String> {
+    let clean: String = name?.chars().filter(|c| !c.is_control()).collect();
+    let name: String = clean.trim().chars().take(MAX_NAME_CHARS).collect();
+    let name = name.trim_end();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
 /// Opaque session identifier assigned by the agent.
 pub type SessionId = String;
 
@@ -138,6 +156,14 @@ pub enum Request {
     /// Terminate every pane of a session, or remove an exited one.
     /// → [`Reply::SessionKilled`] once all panes have exited.
     KillSession { session_id: SessionId },
+    /// Set a session's name (`None` or blank: remove it). The agent stores
+    /// [`normalize_name`] of it. Only if [`FEATURE_RENAME_SESSION`] is
+    /// enabled on the connection.
+    /// → [`Reply::SessionRenamed`]
+    RenameSession {
+        session_id: SessionId,
+        name: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +188,10 @@ pub enum Reply {
     Detached,
     PaneKilled,
     SessionKilled,
+    /// The session after the change.
+    SessionRenamed {
+        session: SessionInfo,
+    },
 }
 
 /// Messages sent from the agent to a client.
@@ -447,6 +477,22 @@ pub fn decode<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, CodecError> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn names_are_normalized() {
+        assert_eq!(normalize_name(None), None);
+        assert_eq!(normalize_name(Some("  \t ")), None);
+        assert_eq!(normalize_name(Some(" work ")), Some("work".into()));
+        assert_eq!(
+            normalize_name(Some("a\x1b[31mb\nc\u{9b}")),
+            Some("a[31mbc".into())
+        );
+        let long = "日".repeat(MAX_NAME_CHARS + 5);
+        assert_eq!(
+            normalize_name(Some(&long)).unwrap().chars().count(),
+            MAX_NAME_CHARS
+        );
+    }
+
     use super::*;
 
     fn roundtrip_client(msg: ClientMsg) {

@@ -325,6 +325,19 @@ impl ComlinkHost {
         Ok(info.into())
     }
 
+    /// Set a session's name; `None` or blank removes it. The agent trims it
+    /// and keeps at most 64 characters.
+    pub async fn rename_session(
+        &self,
+        session_id: String,
+        name: Option<String>,
+    ) -> Result<SessionSummary, ComlinkError> {
+        let client = self.client.clone();
+        let session =
+            on_runtime(async move { client.rename_session(&session_id, name).await }).await?;
+        Ok(session.into())
+    }
+
     /// Terminate a session's processes. Returns once it has exited.
     pub async fn kill_session(&self, session_id: String) -> Result<(), ComlinkError> {
         let client = self.client.clone();

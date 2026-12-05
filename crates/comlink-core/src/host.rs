@@ -194,6 +194,23 @@ impl HostClient {
         }
     }
 
+    /// Set (or with `None` remove) a session's name. Fails with
+    /// [`Error::Unsupported`] if the agent is too old.
+    pub async fn rename_session(
+        &self,
+        session_id: &str,
+        name: Option<String>,
+    ) -> Result<SessionInfo, Error> {
+        let req = Request::RenameSession {
+            session_id: session_id.to_string(),
+            name,
+        };
+        match self.request(req).await? {
+            Reply::SessionRenamed { session } => Ok(session),
+            other => Err(Error::UnexpectedReply(Box::new(other))),
+        }
+    }
+
     fn pane_created(reply: Reply) -> Result<(SessionInfo, PaneId), Error> {
         match reply {
             Reply::PaneCreated { session, pane_id } => Ok((session, pane_id)),
@@ -554,6 +571,17 @@ struct HostTask {
     fatal: Arc<OnceLock<String>>,
 }
 
+/// Whether the agent can handle `body` (requests that need a feature).
+fn supports(info: &AgentInfo, body: &Request) -> bool {
+    match body {
+        Request::RenameSession { .. } => info
+            .features
+            .iter()
+            .any(|f| f == comlink_proto::FEATURE_RENAME_SESSION),
+        _ => true,
+    }
+}
+
 async fn wait_state(state: &mut LinkState) -> Wake {
     match state {
         LinkState::Offline { retry_at } => {
@@ -644,6 +672,16 @@ impl HostTask {
     fn send_request(&mut self, body: Request, purpose: Pending) -> Result<(), Pending> {
         let id = self.next_id();
         match &self.state {
+            // Older agents cannot decode it; answer here instead.
+            LinkState::Online(link) if !supports(&link.info, &body) => {
+                if let Pending::User(tx) = purpose {
+                    let _ = tx.send(Err(Error::Unsupported(format!(
+                        "comlink-agent {} cannot do this; update it on the server",
+                        link.info.agent_version
+                    ))));
+                }
+                Ok(())
+            }
             LinkState::Online(link) => {
                 link.send(ClientMsg::Request { id, body });
                 self.pending.insert(id, purpose);

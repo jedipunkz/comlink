@@ -38,6 +38,9 @@ pub enum Error {
     /// The host client stopped after an unrecoverable error.
     #[error("{0}")]
     Fatal(String),
+    /// The agent does not support the request (it is too old).
+    #[error("{0}")]
+    Unsupported(String),
 }
 
 impl From<ErrorBody> for Error {
@@ -266,7 +269,7 @@ impl Connection {
         tx.send(&ClientMsg::Hello {
             protocol_version: PROTOCOL_VERSION,
             client_name: client_name.to_string(),
-            features: Vec::new(),
+            features: vec![comlink_proto::FEATURE_RENAME_SESSION.into()],
         })
         .await
         .map_err(closed)?;
