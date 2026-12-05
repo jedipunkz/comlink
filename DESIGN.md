@@ -422,7 +422,7 @@ The client uses russh's defaults with these restrictions:
 
 ### 7.4 Supply chain
 
-- `cargo deny check` (`deny.toml`: RustSec advisories, yanked crates, license allow-list, crates.io as the only source) runs on every push, pull request and daily in CI.
+- `cargo deny check` (`deny.toml`: RustSec advisories, yanked crates, license allow-list, crates.io as the only source) runs in CI on every push and pull request that changes dependencies or `deny.toml`, and daily.
 - Dependabot opens weekly update PRs for crates and GitHub Actions.
 - GitHub Actions are pinned to full commit SHAs; checkout does not persist credentials.
 - CI builds with `--locked`.
