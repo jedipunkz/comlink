@@ -163,3 +163,64 @@ async fn fatal_handshake_error_fails_requests_and_streams() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn pause_disconnects_until_resume_and_streams_catch_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = dir.path().join("rt");
+    let count = dir.path().join("count");
+    let _reaper = DaemonReaper(rt.clone());
+    let (host, mut host_events) = HostClient::spawn(HostConfig {
+        endpoint: counting_endpoint(&rt, &count),
+        client_name: "test".into(),
+    });
+    connected(&mut host_events).await;
+    let id = host
+        .create_session(None, 80, 24, Some(vec!["/bin/sh".into()]))
+        .await
+        .unwrap()
+        .id;
+    let (s, mut ev) = host.attach(id.clone(), 80, 24, TerminalMode::Emulated);
+    wait_for(&mut ev, |e, _| matches!(e, SessionEvent::Connected { .. })).await;
+
+    // Paused: the client disconnects (the agent sees no attached client)
+    // and does not reconnect, even when asked to.
+    host.pause();
+    host.reconnect_now();
+    let (observer, mut observer_events) = HostClient::spawn(HostConfig {
+        endpoint: counting_endpoint(&rt, &dir.path().join("observer")),
+        client_name: "observer".into(),
+    });
+    connected(&mut observer_events).await;
+    let attached = || async {
+        let list = observer.list_sessions().await.unwrap();
+        list.iter().find(|i| i.id == id).unwrap().attached_clients
+    };
+    let deadline = tokio::time::Instant::now() + common::WAIT;
+    while attached().await != 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "still attached while paused"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(connections(&count), 1, "no reconnect while paused");
+    assert_eq!(attached().await, 0);
+
+    // Typed while paused: buffered and sent after the resume.
+    s.input(b"echo paused_$((5+5))\n".to_vec());
+    host.resume();
+    wait_for(&mut ev, |e, _| {
+        matches!(
+            e,
+            SessionEvent::Connected {
+                mode: ResumeMode::Incremental
+            }
+        )
+    })
+    .await;
+    wait_for(&mut ev, |_, t| t.contains("paused_10")).await;
+    assert_eq!(connections(&count), 2);
+    assert_eq!(attached().await, 1);
+}
