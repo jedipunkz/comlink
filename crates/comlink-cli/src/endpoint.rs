@@ -1,16 +1,18 @@
 //! Builds the client endpoint from command-line options.
 
 use std::io::{BufRead, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use comlink_core::Endpoint;
 use comlink_core::ssh::{
-    DEFAULT_AGENT_COMMAND, DEFAULT_PORT, HostKeyPrompt, KnownHostsFile, SshAuth, SshConfig,
-    UnknownHostPolicy, default_identity_files,
+    DEFAULT_AGENT_COMMAND, DEFAULT_PORT, HostKeyPrompt, KeyFileStatus, KnownHostsFile, SshAuth,
+    SshConfig, UnknownHostPolicy, check_key_file, default_identity_files,
 };
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::terminal;
 
 #[derive(Debug, Args)]
 pub struct EndpointArgs {
@@ -23,7 +25,8 @@ pub struct EndpointArgs {
     #[arg(short = 'p', long)]
     pub port: Option<u16>,
 
-    /// SSH private key file; repeatable. Default: ssh-agent, then
+    /// SSH private key file; repeatable. Asks for the passphrase of an
+    /// encrypted key. Default: ssh-agent, then
     /// ~/.ssh/id_ed25519, id_ecdsa, id_rsa.
     #[arg(short = 'i', long = "identity", value_name = "FILE")]
     pub identities: Vec<PathBuf>,
@@ -120,6 +123,77 @@ fn ask_on_terminal(p: &HostKeyPrompt) -> bool {
     line.trim() == "yes"
 }
 
+const PASSPHRASE_TRIES: usize = 3;
+
+/// Auth method for an `-i` key. An encrypted key gets its passphrase asked on
+/// the terminal, up to three tries like OpenSSH. An empty answer, three wrong
+/// ones, or no terminal leave it without a passphrase: authentication then
+/// reports it as unusable and moves on to the next key.
+fn identity_auth(path: &Path, interactive: bool) -> Result<SshAuth> {
+    let without = || SshAuth::KeyFile {
+        path: path.to_path_buf(),
+        passphrase: None,
+    };
+    if !interactive
+        || !std::io::stdin().is_terminal()
+        || check_key_file(path, None) != KeyFileStatus::Encrypted
+    {
+        return Ok(without());
+    }
+    let prompt = format!("Enter passphrase for key '{}': ", path.display());
+    for _ in 0..PASSPHRASE_TRIES {
+        let pass = read_hidden(&prompt)?;
+        if pass.is_empty() {
+            break;
+        }
+        if check_key_file(path, Some(&pass)) == KeyFileStatus::Usable {
+            return Ok(SshAuth::KeyFile {
+                path: path.to_path_buf(),
+                passphrase: Some(pass),
+            });
+        }
+        eprintln!("Bad passphrase.");
+    }
+    Ok(without())
+}
+
+/// Read a line from the terminal without echoing it. Ctrl-C aborts.
+fn read_hidden(prompt: &str) -> Result<String> {
+    let mut err = std::io::stderr();
+    write!(err, "{prompt}")?;
+    err.flush()?;
+    terminal::enable_raw_mode()?;
+    let line = read_hidden_raw();
+    // Restore the terminal before acting on the result, error or not.
+    let restored = terminal::disable_raw_mode();
+    eprintln!();
+    restored?;
+    line?.context("passphrase entry cancelled")
+}
+
+/// Key loop of [`read_hidden`], run in raw mode. `None` means cancelled.
+fn read_hidden_raw() -> Result<Option<String>> {
+    let mut line = String::new();
+    loop {
+        let Event::Key(k) = event::read()? else {
+            continue;
+        };
+        if k.kind != KeyEventKind::Press {
+            continue;
+        }
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        match k.code {
+            KeyCode::Enter => return Ok(Some(line)),
+            KeyCode::Char('c') if ctrl => return Ok(None),
+            KeyCode::Backspace => {
+                line.pop();
+            }
+            KeyCode::Char(c) if !ctrl => line.push(c),
+            _ => {}
+        }
+    }
+}
+
 impl EndpointArgs {
     /// `interactive`: ask about unknown host keys (otherwise reject them).
     pub fn build(&self, interactive: bool) -> Result<Endpoint> {
@@ -162,11 +236,8 @@ impl EndpointArgs {
         } else {
             self.identities
                 .iter()
-                .map(|path| SshAuth::KeyFile {
-                    path: path.clone(),
-                    passphrase: None,
-                })
-                .collect()
+                .map(|path| identity_auth(path, interactive))
+                .collect::<Result<_>>()?
         };
         let known_hosts = match &self.known_hosts {
             Some(p) => p.clone(),
