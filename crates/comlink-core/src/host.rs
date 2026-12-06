@@ -586,17 +586,8 @@ struct HostTask {
 
 /// Whether the agent can handle `body` (requests that need a feature).
 fn supports(info: &AgentInfo, body: &Request) -> bool {
-    match body {
-        Request::RenameSession { .. } => info
-            .features
-            .iter()
-            .any(|f| f == comlink_proto::FEATURE_RENAME_SESSION),
-        Request::PaneCommands { .. } => info
-            .features
-            .iter()
-            .any(|f| f == comlink_proto::FEATURE_PANE_COMMANDS),
-        _ => true,
-    }
+    body.required_feature()
+        .is_none_or(|f| info.features.iter().any(|x| x == f))
 }
 
 async fn wait_state(state: &mut LinkState) -> Wake {
