@@ -406,7 +406,26 @@ class TerminalView(context: Context) : View(context) {
 
     // ---------------------------------------------------------------- layout
 
+    /**
+     * Measured width of single wide characters (CJK, box drawing, emoji),
+     * regular and bold, at the current font and size (#67): measuring every
+     * one on every draw is costly on screens full of Japanese text. Cleared
+     * when the font or size changes, and when it grows past [WIDTH_CACHE_MAX].
+     */
+    private val regularWidths = HashMap<String, Float>()
+    private val boldWidths = HashMap<String, Float>()
+
+    /** [paint.measureText] of [text], cached; [paint] must hold the span's typeface. */
+    private fun glyphWidth(text: String, bold: Boolean): Float {
+        val cache = if (bold) boldWidths else regularWidths
+        cache[text]?.let { return it }
+        if (cache.size >= WIDTH_CACHE_MAX) cache.clear()
+        return paint.measureText(text).also { cache[text] = it }
+    }
+
     private fun updateMetrics() {
+        regularWidths.clear()
+        boldWidths.clear()
         paint.typeface = faces.regular
         paint.textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, fontSizeSp, density)
         val fm = paint.fontMetrics
@@ -474,7 +493,7 @@ class TerminalView(context: Context) : View(context) {
             canvas.drawText(text, x, baseline, paint)
         } else {
             // A single non-ASCII character: fit it into its cells.
-            val measured = paint.measureText(text)
+            val measured = glyphWidth(text, span.bold)
             if (measured > w && measured > 0f) {
                 canvas.save()
                 canvas.scale(w / measured, 1f, x, baseline)
@@ -519,5 +538,7 @@ class TerminalView(context: Context) : View(context) {
     private companion object {
         /** `KeyCharacterMap.COMBINING_ACCENT`: a dead key, not a character. */
         const val KeyCharacterMapCombining = 0x80000000.toInt()
+        /** Distinct wide characters kept per typeface before the cache starts over. */
+        const val WIDTH_CACHE_MAX = 4096
     }
 }
