@@ -254,3 +254,26 @@ async fn missing_agent_binary_is_reported() {
     assert!(matches!(err, Error::ClosedDuringHandshake { .. }), "{err}");
     assert!(err.to_string().contains("/nonexistent/comlink-agent"));
 }
+
+/// A host key question answered after the connect timeout still connects
+/// (#66): the time the user takes is not counted.
+#[tokio::test]
+#[ignore = "requires sshd; run with --include-ignored"]
+async fn slow_host_key_answer_is_not_cut_off() {
+    let sshd = Sshd::start().await;
+    let slow = UnknownHostPolicy::Ask(Arc::new(|_| {
+        std::thread::sleep(comlink_core::host::CONNECT_TIMEOUT + Duration::from_secs(2));
+        true
+    }));
+    let ep = Endpoint::Ssh(Arc::new(sshd.config("client_key", slow)));
+    let (host, _events) = comlink_core::HostClient::spawn(comlink_core::HostConfig {
+        endpoint: ep,
+        client_name: "test".into(),
+    });
+    let sessions = tokio::time::timeout(Duration::from_secs(30), host.list_sessions())
+        .await
+        .expect("connected after the slow answer")
+        .unwrap();
+    assert!(sessions.is_empty());
+    assert!(sshd.path("known_hosts").exists());
+}

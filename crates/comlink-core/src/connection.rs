@@ -1,3 +1,4 @@
+use crate::wait::UserWait;
 use std::any::Any;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -190,6 +191,16 @@ pub struct Connection {
 impl Connection {
     /// Connect to `endpoint` and perform the protocol handshake.
     pub async fn connect(endpoint: &Endpoint, client_name: &str) -> Result<Self, Error> {
+        Self::connect_with(endpoint, client_name, &UserWait::default()).await
+    }
+
+    /// Like [`Connection::connect`]; time spent on host key questions is
+    /// recorded in `wait`, so a caller's timeout can leave it out.
+    pub async fn connect_with(
+        endpoint: &Endpoint,
+        client_name: &str,
+        wait: &UserWait,
+    ) -> Result<Self, Error> {
         let (r, w, keep): (Reader, Writer, Keepalive) = match endpoint {
             Endpoint::Unix(path) => {
                 let s = tokio::net::UnixStream::connect(path).await?;
@@ -216,7 +227,7 @@ impl Connection {
                 )
             }
             Endpoint::Ssh(cfg) => {
-                let (stream, session) = ssh::open(cfg).await?;
+                let (stream, session) = ssh::open(cfg, wait).await?;
                 let (r, w) = tokio::io::split(stream);
                 (Box::new(r), Box::new(w), session)
             }
