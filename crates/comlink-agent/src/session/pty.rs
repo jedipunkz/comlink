@@ -69,6 +69,10 @@ pub trait PtyBackend: Send + 'static {
     fn resize(&mut self, cols: u16, rows: u16) -> std::io::Result<()>;
     /// Send `sig` to every process group of the pane.
     fn signal(&mut self, sig: Signal);
+    /// Leader of the terminal's foreground process group, if known.
+    fn foreground_pid(&self) -> Option<i32> {
+        None
+    }
 }
 
 /// Stands in for the PTY of a pane restored as exited: there is nothing to
@@ -91,6 +95,37 @@ pub fn process_cwd(pid: i32) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+/// Name of the program `pid` runs, for a pane tab: like tmux, the last path
+/// component of `argv[0]` without a login shell's leading `-`, else the
+/// kernel's name for it. `None` where the platform does not tell.
+pub fn process_name(pid: i32) -> Option<String> {
+    // ponytail: Linux only; macOS needs proc_name() / sysctl(KERN_PROCARGS2).
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    let argv0 = cmdline.split(|&b| b == 0).next().unwrap_or_default();
+    command_name(argv0).or_else(|| {
+        let comm = std::fs::read(format!("/proc/{pid}/comm")).ok()?;
+        command_name(&comm)
+    })
+}
+
+/// `argv0` reduced to a program name: last path component, leading `-`
+/// removed, control characters removed, at most `MAX_COMMAND_CHARS`.
+fn command_name(argv0: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(argv0);
+    let base = text.trim().rsplit('/').next().unwrap_or_default();
+    let base = base.strip_prefix('-').unwrap_or(base);
+    let name: String = base
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(comlink_proto::MAX_COMMAND_CHARS)
+        .collect();
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 /// Whether `pid` is alive and in the session led by `leader` (a process of
@@ -339,6 +374,10 @@ impl LocalPty {
 }
 
 impl PtyBackend for LocalPty {
+    fn foreground_pid(&self) -> Option<i32> {
+        self.master.process_group_leader().filter(|&p| p > 0)
+    }
+
     fn resize(&mut self, cols: u16, rows: u16) -> std::io::Result<()> {
         self.master
             .resize(PtySize {
@@ -463,6 +502,27 @@ mod tests {
         let sid = getsid(None).unwrap().as_raw();
         assert!(in_session(me, sid));
         assert!(!in_session(me, sid + 1));
+    }
+
+    #[test]
+    fn command_names_drop_path_and_login_dash() {
+        assert_eq!(command_name(b"-zsh").as_deref(), Some("zsh"));
+        assert_eq!(command_name(b"/usr/bin/vim").as_deref(), Some("vim"));
+        assert_eq!(command_name(b"claude").as_deref(), Some("claude"));
+        assert_eq!(command_name(b"bad\x1b]0;x\x07").as_deref(), Some("bad]0;x"));
+        assert_eq!(command_name(b"").as_deref(), None);
+        assert_eq!(command_name(b"/").as_deref(), None);
+        let long = "a".repeat(100);
+        assert_eq!(
+            command_name(long.as_bytes()).unwrap().len(),
+            comlink_proto::MAX_COMMAND_CHARS
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn own_process_has_a_name() {
+        assert!(process_name(std::process::id() as i32).is_some());
     }
 
     #[test]

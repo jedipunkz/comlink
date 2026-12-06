@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use comlink_proto::{
-    ChannelId, ClientMsg, ErrorBody, ErrorCode, PaneId, Reply, Request, RequestId, ServerMsg,
-    SessionId, SessionInfo, SplitDirection,
+    ChannelId, ClientMsg, ErrorBody, ErrorCode, PaneCommand, PaneId, Reply, Request, RequestId,
+    ServerMsg, SessionId, SessionInfo, SplitDirection,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -207,6 +207,18 @@ impl HostClient {
         };
         match self.request(req).await? {
             Reply::SessionRenamed { session } => Ok(session),
+            other => Err(Error::UnexpectedReply(Box::new(other))),
+        }
+    }
+
+    /// The foreground program of each pane of a session. Fails with
+    /// [`Error::Unsupported`] if the agent is too old.
+    pub async fn pane_commands(&self, session_id: &str) -> Result<Vec<PaneCommand>, Error> {
+        let req = Request::PaneCommands {
+            session_id: session_id.to_string(),
+        };
+        match self.request(req).await? {
+            Reply::PaneCommands { panes } => Ok(panes),
             other => Err(Error::UnexpectedReply(Box::new(other))),
         }
     }
@@ -578,6 +590,10 @@ fn supports(info: &AgentInfo, body: &Request) -> bool {
             .features
             .iter()
             .any(|f| f == comlink_proto::FEATURE_RENAME_SESSION),
+        Request::PaneCommands { .. } => info
+            .features
+            .iter()
+            .any(|f| f == comlink_proto::FEATURE_PANE_COMMANDS),
         _ => true,
     }
 }
