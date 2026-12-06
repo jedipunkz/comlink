@@ -60,6 +60,7 @@ class HostRepository(context: Context) {
 
     fun get(id: String): Host? = _hosts.value.find { it.id == id }
 
+    @Synchronized
     fun save(host: Host) {
         val list = _hosts.value.toMutableList()
         val i = list.indexOfFirst { it.id == host.id }
@@ -67,7 +68,17 @@ class HostRepository(context: Context) {
         store(list)
     }
 
+    @Synchronized
     fun delete(id: String) = store(_hosts.value.filterNot { it.id == id })
+
+    /** Re-seal passwords sealed by earlier versions ([Sealer.reseal]). True if there were any. */
+    @Synchronized
+    fun reseal(): Boolean {
+        val list = _hosts.value
+        if (list.none { h -> h.sealedPassword?.let(Sealer::isLegacy) == true }) return false
+        store(list.map { h -> h.copy(sealedPassword = h.sealedPassword?.let(Sealer::reseal)) })
+        return true
+    }
 
     private fun store(list: List<Host>) {
         val array = JSONArray()

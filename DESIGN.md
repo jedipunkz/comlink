@@ -406,7 +406,7 @@ The client uses russh's defaults with these restrictions:
 
 ### 7.2 Client authentication
 
-- The app generates an Ed25519 key pair per device. The private key is stored encrypted with an AES key held in Android Keystore (Keystore itself does not support Ed25519 on all API levels).
+- The app generates an Ed25519 key pair per device. The private key is stored encrypted with an AES key held in Android Keystore (Keystore itself does not support Ed25519 on all API levels). The AES key can be used only while the device is unlocked (Android 9+). Secrets sealed by versions before this restriction are re-sealed with the new key at app start; the old, unrestricted key is deleted at a later start that finds none left. Only the private key is stored; the public key is derived from it.
 - The app shows the public key in OpenSSH format (copy / share / QR) for the user to add to `~/.ssh/authorized_keys` on the server.
 - Importing existing private keys: pasted as text (OpenSSH or PEM). A passphrase is used once to decrypt the key; the key is then stored like the device key, encrypted with the Keystore AES key, and the passphrase is not kept. Each host uses the device key, one imported key, or none.
 - Password authentication: optional per host, tried after the key. The `password` method first, then `keyboard-interactive` with the password as the answer to hidden prompts (servers that leave passwords to PAM). The password is stored encrypted with the same Keystore AES key, so that reconnects need no input. Unlike a key, a stolen phone's password cannot be revoked per device on the server; prefer keys.

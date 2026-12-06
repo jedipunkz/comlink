@@ -41,6 +41,7 @@ class KeyRepository(context: Context) {
      * Read [text] (OpenSSH or PEM; [passphrase] if it is encrypted) and store
      * it. Throws if the key cannot be read. Call off the main thread.
      */
+    @Synchronized
     fun import(name: String, text: String, passphrase: String?): ImportedKey {
         val parsed = importPrivateKey(text, passphrase?.takeIf { it.isNotEmpty() })
         val key = ImportedKey(
@@ -55,7 +56,17 @@ class KeyRepository(context: Context) {
 
     fun get(id: String): ImportedKey? = _keys.value.find { it.id == id }
 
+    @Synchronized
     fun delete(id: String) = store(_keys.value.filterNot { it.id == id })
+
+    /** Re-seal keys sealed by earlier versions ([Sealer.reseal]). True if there were any. */
+    @Synchronized
+    fun reseal(): Boolean {
+        val list = _keys.value
+        if (list.none { Sealer.isLegacy(it.sealedPrivateKey) }) return false
+        store(list.map { it.copy(sealedPrivateKey = Sealer.reseal(it.sealedPrivateKey)) })
+        return true
+    }
 
     private fun store(list: List<ImportedKey>) {
         val array = JSONArray()
