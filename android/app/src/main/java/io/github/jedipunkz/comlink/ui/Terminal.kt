@@ -203,8 +203,9 @@ fun TerminalScreen(
             topBar = {
                 TopAppBar(
                     title = {
-                        // Host name at most a third of the screen; the pane
-                        // tabs take the rest of the bar and scroll.
+                        // Host name, then session name, each at most a third
+                        // of the screen; the pane tabs take the rest of the
+                        // bar and scroll.
                         val maxTitle = LocalConfiguration.current.screenWidthDp.dp / 3
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
@@ -215,6 +216,14 @@ fun TerminalScreen(
                                 modifier = Modifier.widthIn(max = maxTitle),
                             )
                             summary?.let { s ->
+                                Text(
+                                    s.name ?: "Session ${s.id}",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.widthIn(max = maxTitle).padding(start = 8.dp),
+                                )
                                 PaneBar(
                                     s,
                                     shown,
@@ -321,7 +330,7 @@ private fun BlackChrome(content: @Composable () -> Unit) {
 /**
  * The session's panes, grouped by window; one is shown at a time
  * (DESIGN.md §4.4). Labels: window name or number, then pane number.
- * Shown in the app bar, right of the host name.
+ * Shown in the app bar, right of the session name.
  */
 @Composable
 private fun PaneBar(
