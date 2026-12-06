@@ -94,9 +94,14 @@ fun TerminalScreen(
     var status by remember { mutableStateOf<String?>("Attaching…") }
     var ended by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
-    // Where a long press opened the paste menu (pixels in the view); null: closed.
+    // Where a long press on no character opened the paste menu (pixels in the view); null: closed.
     var pressAt by remember { mutableStateOf<IntOffset?>(null) }
-    LaunchedEffect(view) { view.onLongPress = { x, y -> pressAt = IntOffset(x.toInt(), y.toInt()) } }
+    LaunchedEffect(view) {
+        view.onLongPress = { x, y -> pressAt = IntOffset(x.toInt(), y.toInt()) }
+        view.onCopy = { text ->
+            context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(sensitiveClip("terminal", text))
+        }
+    }
     val settings by app.terminalSettings.settings.collectAsState()
     LaunchedEffect(view, settings) { view.applySettings(settings) }
     // Keep the terminal out of screenshots, recordings and recent apps (#68).
