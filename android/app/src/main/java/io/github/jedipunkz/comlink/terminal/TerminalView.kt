@@ -74,6 +74,16 @@ class TerminalView(context: Context) : View(context) {
     private var theme = TerminalTheme.CLASSIC
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = faces.regular }
 
+    /**
+     * Measured width of single wide characters (CJK, box drawing, emoji),
+     * regular and bold, at the current font and size (#67): measuring every
+     * one on every draw is costly on screens full of Japanese text. Cleared
+     * when the font or size changes, and when it grows past [WIDTH_CACHE_MAX].
+     * Declared before `init`, which clears them through [updateMetrics].
+     */
+    private val regularWidths = HashMap<String, Float>()
+    private val boldWidths = HashMap<String, Float>()
+
     /** Called with the new size after a pinch zoom. */
     var onFontSizeChanged: ((Float) -> Unit)? = null
     private val fill = Paint()
@@ -405,15 +415,6 @@ class TerminalView(context: Context) : View(context) {
     }
 
     // ---------------------------------------------------------------- layout
-
-    /**
-     * Measured width of single wide characters (CJK, box drawing, emoji),
-     * regular and bold, at the current font and size (#67): measuring every
-     * one on every draw is costly on screens full of Japanese text. Cleared
-     * when the font or size changes, and when it grows past [WIDTH_CACHE_MAX].
-     */
-    private val regularWidths = HashMap<String, Float>()
-    private val boldWidths = HashMap<String, Float>()
 
     /** [paint.measureText] of [text], cached; [paint] must hold the span's typeface. */
     private fun glyphWidth(text: String, bold: Boolean): Float {
