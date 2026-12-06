@@ -1,8 +1,12 @@
 package io.github.jedipunkz.comlink.ui
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.os.Build
+import android.os.PersistableBundle
+import android.view.WindowManager
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -94,6 +98,12 @@ fun TerminalScreen(
     LaunchedEffect(view) { view.onLongPress = { x, y -> pressAt = IntOffset(x.toInt(), y.toInt()) } }
     val settings by app.terminalSettings.settings.collectAsState()
     LaunchedEffect(view, settings) { view.applySettings(settings) }
+    // Keep the terminal out of screenshots, recordings and recent apps (#68).
+    val window = LocalActivity.current?.window
+    DisposableEffect(window, settings.secureScreen) {
+        if (settings.secureScreen) window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        onDispose { window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) }
+    }
     LaunchedEffect(view) {
         // Pinch zoom changes the saved size, for every terminal.
         view.onFontSizeChanged = { size -> app.terminalSettings.update { it.copy(fontSizeSp = size) } }
@@ -276,7 +286,7 @@ fun TerminalScreen(
                             DropdownMenuItem(text = { Text("Copy screen text") }, onClick = {
                                 menu = false
                                 context.getSystemService(ClipboardManager::class.java)
-                                    ?.setPrimaryClip(ClipData.newPlainText("terminal", view.screenText()))
+                                    ?.setPrimaryClip(sensitiveClip("terminal", view.screenText()))
                             })
                             DropdownMenuItem(text = { Text("Terminal settings") }, onClick = {
                                 menu = false
@@ -337,6 +347,19 @@ fun TerminalScreen(
         }
     }
 }
+
+/**
+ * Plain text marked sensitive, so the system's clipboard preview does not
+ * show it (API 33+; #68). Terminal text may hold tokens or passwords.
+ */
+private fun sensitiveClip(label: String, text: String): ClipData =
+    ClipData.newPlainText(label, text).apply {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            description.extras = PersistableBundle().apply {
+                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+            }
+        }
+    }
 
 /**
  * Dark colors with a black background and app bar for the terminal screen,

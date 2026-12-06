@@ -188,7 +188,7 @@ SessionStream┘                 ├─ requests: id → waiting caller
 - SSH private key generated on the device; stored encrypted with a key held in Android Keystore.
 - Foreground service while sessions are being watched (§8.4).
 - Clipboard integration (§9).
-- Terminal settings, shared by all hosts: font (system monospace, or the bundled JetBrains Mono, Fira Code, Source Code Pro; ligatures off so every cell stays one glyph), font size (8–32 sp; pinch zoom saves it too) and color theme (Classic xterm, Tokyo Night, Solarized Dark/Light, Kanagawa Wave, Gruvbox Dark). A theme sets the default colors, the cursor and the 16 ANSI colors; colors 16–255 stay xterm's.
+- Terminal settings, shared by all hosts: font (system monospace, or the bundled JetBrains Mono, Fira Code, Source Code Pro; ligatures off so every cell stays one glyph), font size (8–32 sp; pinch zoom saves it too) and color theme (Classic xterm, Tokyo Night, Solarized Dark/Light, Kanagawa Wave, Gruvbox Dark). A theme sets the default colors, the cursor and the 16 ANSI colors; colors 16–255 stay xterm's. A privacy switch (on by default) keeps the terminal screen out of screenshots, screen recordings and the recent apps view (`FLAG_SECURE`); "Copy screen text" marks the clip sensitive so the clipboard preview hides it (Android 13+).
 
 ## 5. Session Persistence and Resume
 
