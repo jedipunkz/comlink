@@ -33,6 +33,16 @@ class DeviceKey(context: Context) {
         create()
     }
 
+    /** Re-seal a key sealed by an earlier version ([Sealer.reseal]). True if it was. */
+    @Synchronized
+    fun reseal(): Boolean {
+        if (!file.exists()) return false
+        val sealed = file.readText()
+        if (!Sealer.isLegacy(sealed)) return false
+        writeAtomically(file, Sealer.reseal(sealed))
+        return true
+    }
+
     private fun privateKeyLocked(): String {
         if (!file.exists()) create()
         return Sealer.open(file.readText())
