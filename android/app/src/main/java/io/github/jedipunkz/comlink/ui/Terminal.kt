@@ -66,6 +66,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.PopupProperties
 import io.github.jedipunkz.comlink.ComlinkApp
 import io.github.jedipunkz.comlink.conn.LinkState
 import io.github.jedipunkz.comlink.terminal.Key
@@ -332,8 +333,14 @@ fun TerminalScreen(
                     AndroidView(factory = { view }, modifier = Modifier.fillMaxSize())
                     pressAt?.let { at ->
                         // A zero-size anchor at the press, so the menu opens there.
+                        // Not focusable: a focused popup takes focus from the
+                        // terminal, which closes the soft keyboard.
                         Box(Modifier.offset { at }) {
-                            DropdownMenu(expanded = true, onDismissRequest = { pressAt = null }) {
+                            DropdownMenu(
+                                expanded = true,
+                                onDismissRequest = { pressAt = null },
+                                properties = PopupProperties(focusable = false),
+                            ) {
                                 DropdownMenuItem(text = { Text("Paste") }, onClick = {
                                     pressAt = null
                                     paste()
