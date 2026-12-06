@@ -37,6 +37,11 @@ pub const FEATURE_RENAME_SESSION: &str = "rename_session";
 /// to agents that enabled the feature; older agents cannot decode it.
 pub const FEATURE_PANE_COMMANDS: &str = "pane_commands";
 
+/// Every feature this version implements. Agents enable these, clients
+/// ask for them; [`Request::required_feature`] says which request needs
+/// which.
+pub const ALL_FEATURES: &[&str] = &[FEATURE_RENAME_SESSION, FEATURE_PANE_COMMANDS];
+
 /// Longest program name the agent reports in [`PaneCommand`], in characters.
 pub const MAX_COMMAND_CHARS: usize = 32;
 
@@ -175,6 +180,26 @@ pub enum Request {
     /// Only if [`FEATURE_PANE_COMMANDS`] is enabled on the connection.
     /// → [`Reply::PaneCommands`]
     PaneCommands { session_id: SessionId },
+}
+
+impl Request {
+    /// The feature that must be enabled on the connection for this request
+    /// (older agents cannot decode it), if any.
+    pub fn required_feature(&self) -> Option<&'static str> {
+        match self {
+            Request::RenameSession { .. } => Some(FEATURE_RENAME_SESSION),
+            Request::PaneCommands { .. } => Some(FEATURE_PANE_COMMANDS),
+            Request::ListSessions
+            | Request::CreateSession { .. }
+            | Request::CreateWindow { .. }
+            | Request::SplitPane { .. }
+            | Request::SelectPane { .. }
+            | Request::Attach { .. }
+            | Request::Detach { .. }
+            | Request::KillPane { .. }
+            | Request::KillSession { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

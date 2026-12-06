@@ -6,8 +6,8 @@ use std::sync::Arc;
 use bytes::{Bytes, BytesMut};
 use comlink_proto::frame::{MAX_FRAME, encode_frame, read_frame};
 use comlink_proto::{
-    ChannelId, ClientMsg, ErrorBody, ErrorCode, FEATURE_PANE_COMMANDS, FEATURE_RENAME_SESSION,
-    Limits, PROTOCOL_VERSION, Reply, Request, RequestId, ServerMsg, decode, normalize_name,
+    ALL_FEATURES, ChannelId, ClientMsg, ErrorBody, ErrorCode, Limits, PROTOCOL_VERSION, Reply,
+    Request, RequestId, ServerMsg, decode, normalize_name,
 };
 use nix::unistd::Uid;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
@@ -28,9 +28,6 @@ pub const MAX_INPUT: usize = 64 * 1024;
 const OUT_QUEUE: usize = 1024;
 /// Read and write buffer of a client connection.
 const IO_BUF: usize = 64 * 1024;
-/// Optional message families this agent implements (none yet; M5 adds
-/// "activity").
-const FEATURES: &[&str] = &[FEATURE_RENAME_SESSION, FEATURE_PANE_COMMANDS];
 
 pub fn limits() -> Limits {
     Limits {
@@ -146,6 +143,7 @@ where
         manager,
         out: out_tx,
         handshaken: false,
+        features: Vec::new(),
         channels: HashMap::new(),
         next_ch: 1,
         overflowed: HashSet::new(),
@@ -188,6 +186,8 @@ struct Connection {
     manager: Arc<SessionManager>,
     out: mpsc::Sender<ServerMsg>,
     handshaken: bool,
+    /// Features enabled in the handshake.
+    features: Vec<String>,
     channels: HashMap<ChannelId, Channel>,
     next_ch: ChannelId,
     /// Channels that rejected input; reported once until input is accepted
@@ -253,10 +253,11 @@ impl Connection {
             } if protocol_version == PROTOCOL_VERSION => {
                 let enabled: Vec<String> = features
                     .into_iter()
-                    .filter(|f| FEATURES.contains(&f.as_str()))
+                    .filter(|f| ALL_FEATURES.contains(&f.as_str()))
                     .collect();
                 tracing::info!(%client_name, ?enabled, "handshake ok");
                 self.handshaken = true;
+                self.features = enabled.clone();
                 self.send(ServerMsg::HelloAck {
                     protocol_version: PROTOCOL_VERSION,
                     agent_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -292,6 +293,18 @@ impl Connection {
     }
 
     async fn request(&mut self, id: RequestId, body: Request) {
+        // A client must not use a feature it did not negotiate: an older
+        // agent could not decode the request.
+        if let Some(f) = body.required_feature()
+            && !self.features.iter().any(|x| x == f)
+        {
+            let result = Err(err(
+                ErrorCode::InvalidRequest,
+                format!("feature {f} was not enabled in Hello"),
+            ));
+            self.send(ServerMsg::Response { id, result }).await;
+            return;
+        }
         let result = match body {
             Request::ListSessions => Ok(Reply::SessionList {
                 sessions: self.manager.list().await,
@@ -674,6 +687,75 @@ mod tests {
             panic!("must not read ahead")
         });
         assert!(matches!(ev, SubEvent::Exited { .. }) && held.is_none());
+    }
+
+    /// Handshake with `features` over an in-memory stream, send one
+    /// request and return its result.
+    async fn request_with(features: &[&str], body: Request) -> Result<Reply, ErrorBody> {
+        use crate::session::SessionConfig;
+        let manager = Arc::new(SessionManager::new(SessionConfig {
+            shell: "/bin/sh".into(),
+            scrollback_bytes: 1 << 16,
+            snapshot_scrollback_lines: 10,
+            max_panes: 4,
+        }));
+        let (client, server) = tokio::io::duplex(1 << 16);
+        tokio::spawn(handle_connection(server, manager));
+        let (mut r, mut w) = tokio::io::split(client);
+        let mut recv = async || -> ServerMsg {
+            let frame = read_frame(&mut r).await.unwrap().unwrap();
+            decode(&frame).unwrap()
+        };
+        let hello = ClientMsg::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_name: "test".into(),
+            features: features.iter().map(|f| f.to_string()).collect(),
+        };
+        w.write_all(&encode_frame(&hello).unwrap()).await.unwrap();
+        assert!(matches!(recv().await, ServerMsg::HelloAck { .. }));
+        let req = ClientMsg::Request { id: 7, body };
+        w.write_all(&encode_frame(&req).unwrap()).await.unwrap();
+        match recv().await {
+            ServerMsg::Response { id: 7, result } => result,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_need_their_feature() {
+        let rename = || Request::RenameSession {
+            session_id: "nope".into(),
+            name: None,
+        };
+        let e = request_with(&[], rename()).await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::InvalidRequest, "{e}");
+        // Negotiated: the request reaches the session manager.
+        let e = request_with(ALL_FEATURES, rename()).await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::SessionNotFound, "{e}");
+        // Requests without a feature work without negotiation.
+        assert!(matches!(
+            request_with(&[], Request::ListSessions).await,
+            Ok(Reply::SessionList { .. })
+        ));
+    }
+
+    #[test]
+    fn every_feature_is_required_by_some_request() {
+        let requests = [
+            Request::RenameSession {
+                session_id: String::new(),
+                name: None,
+            },
+            Request::PaneCommands {
+                session_id: String::new(),
+            },
+        ];
+        for f in ALL_FEATURES {
+            assert!(
+                requests.iter().any(|r| r.required_feature() == Some(f)),
+                "{f} is not required by any request"
+            );
+        }
     }
 
     #[test]
