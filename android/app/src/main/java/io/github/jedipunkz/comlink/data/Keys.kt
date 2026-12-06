@@ -1,9 +1,7 @@
 package io.github.jedipunkz.comlink.data
 
 import android.content.Context
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 import uniffi.comlink_ffi.importPrivateKey
@@ -33,15 +31,15 @@ data class ImportedKey(
 
 /** Imported keys, in the app's private preferences. */
 class KeyRepository(context: Context) {
-    private val prefs = context.getSharedPreferences("keys", Context.MODE_PRIVATE)
-    private val _keys = MutableStateFlow(load())
-    val keys: StateFlow<List<ImportedKey>> = _keys
+    private val store = JsonListStore(context, "keys", "keys", ImportedKey::id, ImportedKey::toJson) {
+        ImportedKey.fromJson(it)
+    }
+    val keys: StateFlow<List<ImportedKey>> = store.items
 
     /**
      * Read [text] (OpenSSH or PEM; [passphrase] if it is encrypted) and store
      * it. Throws if the key cannot be read. Call off the main thread.
      */
-    @Synchronized
     fun import(name: String, text: String, passphrase: String?): ImportedKey {
         val parsed = importPrivateKey(text, passphrase?.takeIf { it.isNotEmpty() })
         val key = ImportedKey(
@@ -50,38 +48,21 @@ class KeyRepository(context: Context) {
             publicKey = parsed.publicKeyOpenssh,
             sealedPrivateKey = Sealer.seal(parsed.privateKeyOpenssh),
         )
-        store(_keys.value + key)
+        store.upsert(key)
         return key
     }
 
-    fun get(id: String): ImportedKey? = _keys.value.find { it.id == id }
+    fun get(id: String): ImportedKey? = store.get(id)
 
-    @Synchronized
-    fun delete(id: String) = store(_keys.value.filterNot { it.id == id })
+    fun delete(id: String) = store.delete(id)
 
     /** Re-seal keys sealed by earlier versions ([Sealer.reseal]). True if there were any. */
-    @Synchronized
     fun reseal(): Boolean {
-        val list = _keys.value
-        if (list.none { Sealer.isLegacy(it.sealedPrivateKey) }) return false
-        store(list.map { it.copy(sealedPrivateKey = Sealer.reseal(it.sealedPrivateKey)) })
-        return true
-    }
-
-    private fun store(list: List<ImportedKey>) {
-        val array = JSONArray()
-        list.forEach { array.put(it.toJson()) }
-        prefs.edit().putString(KEY, array.toString()).apply()
-        _keys.value = list
-    }
-
-    private fun load(): List<ImportedKey> {
-        val json = prefs.getString(KEY, null) ?: return emptyList()
-        val array = JSONArray(json)
-        return (0 until array.length()).map { ImportedKey.fromJson(array.getJSONObject(it)) }
-    }
-
-    private companion object {
-        const val KEY = "keys"
+        var found = false
+        store.update { list ->
+            found = list.any { Sealer.isLegacy(it.sealedPrivateKey) }
+            if (found) list.map { it.copy(sealedPrivateKey = Sealer.reseal(it.sealedPrivateKey)) } else list
+        }
+        return found
     }
 }
