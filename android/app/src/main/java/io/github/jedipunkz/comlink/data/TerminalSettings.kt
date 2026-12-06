@@ -11,6 +11,8 @@ data class TerminalSettings(
     val font: TerminalFont = TerminalFont.SYSTEM,
     val fontSizeSp: Float = DEFAULT_FONT_SP,
     val theme: TerminalTheme = TerminalTheme.CLASSIC,
+    /** Keep the terminal out of screenshots, screen recordings and recent apps (#68). */
+    val secureScreen: Boolean = true,
 ) {
     companion object {
         const val MIN_FONT_SP = 8f
@@ -29,6 +31,7 @@ class TerminalSettingsRepository(context: Context) {
         fontSizeSp = prefs.getFloat(SIZE, TerminalSettings.DEFAULT_FONT_SP)
             .coerceIn(TerminalSettings.MIN_FONT_SP, TerminalSettings.MAX_FONT_SP),
         theme = TerminalTheme.byId(prefs.getString(THEME, null)),
+        secureScreen = prefs.getBoolean(SECURE_SCREEN, true),
     )
 
     fun update(change: (TerminalSettings) -> TerminalSettings) {
@@ -39,6 +42,7 @@ class TerminalSettingsRepository(context: Context) {
             .putString(FONT, s.font.id)
             .putFloat(SIZE, s.fontSizeSp)
             .putString(THEME, s.theme.id)
+            .putBoolean(SECURE_SCREEN, s.secureScreen)
             .apply()
         _settings.value = s
     }
@@ -47,5 +51,6 @@ class TerminalSettingsRepository(context: Context) {
         const val FONT = "font"
         const val SIZE = "font_size_sp"
         const val THEME = "theme"
+        const val SECURE_SCREEN = "secure_screen"
     }
 }

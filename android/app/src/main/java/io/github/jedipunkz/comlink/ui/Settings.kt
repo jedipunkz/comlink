@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -23,6 +24,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -52,7 +54,7 @@ import io.github.jedipunkz.comlink.terminal.TerminalFont
 import io.github.jedipunkz.comlink.terminal.TerminalTheme
 import kotlin.math.roundToInt
 
-/** Font, font size and color theme of the terminal; applies to all hosts. */
+/** Font, font size, privacy and color theme of the terminal; applies to all hosts. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun TerminalSettingsScreen(app: ComlinkApp, onBack: () -> Unit) {
@@ -102,6 +104,28 @@ fun TerminalSettingsScreen(app: ComlinkApp, onBack: () -> Unit) {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+
+            Section("Privacy")
+            Row(
+                Modifier.fillMaxWidth().clip(MaterialTheme.shapes.medium)
+                    .toggleable(
+                        value = settings.secureScreen,
+                        role = Role.Switch,
+                        onValueChange = { on -> app.terminalSettings.update { it.copy(secureScreen = on) } },
+                    )
+                    .padding(vertical = 4.dp, horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Hide the terminal from screenshots")
+                    Text(
+                        "Also from screen recordings and the recent apps view.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(checked = settings.secureScreen, onCheckedChange = null)
+            }
 
             Section("Theme")
             Column(Modifier.selectableGroup()) {
