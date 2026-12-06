@@ -1,13 +1,10 @@
 name: Release APK
 
-# After the Android workflow passes on main, build a signed release APK and
-# publish it as the "android-latest" prerelease, replacing the previous one.
+# Run by hand (Actions > Release APK > Run workflow): build a signed release
+# APK from the chosen branch and publish it as the "android-latest"
+# prerelease, replacing the previous one. Merging to main does not release.
 # Phones install it from https://github.com/jedipunkz/comlink/releases/download/android-latest/comlink.apk
 on:
-  workflow_run:
-    workflows: [Android]
-    types: [completed]
-    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -19,12 +16,11 @@ concurrency:
 
 jobs:
   apk:
-    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     env:
-      SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+      SHA: ${{ github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
