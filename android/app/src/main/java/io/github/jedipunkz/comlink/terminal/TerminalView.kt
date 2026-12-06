@@ -4,13 +4,17 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Rect
 import io.github.jedipunkz.comlink.data.TerminalSettings
 import android.os.LocaleList
 import android.text.InputType
 import android.util.TypedValue
+import android.view.ActionMode
 import android.view.GestureDetector
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
+import android.view.Menu
+import android.view.MenuItem
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
@@ -21,6 +25,7 @@ import android.view.inputmethod.InputMethodManager
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -38,8 +43,14 @@ import uniffi.comlink_ffi.TermColor
  */
 @SuppressLint("ViewConstructor")
 class TerminalView(context: Context) : View(context) {
-    /** Called with the touch position (in pixels) on a long press. */
+    /**
+     * Called with the touch position (in pixels) on a long press where there
+     * is no character; a long press on a character selects it instead.
+     */
     var onLongPress: ((x: Float, y: Float) -> Unit)? = null
+
+    /** Called with the selected text when the user copies it. */
+    var onCopy: ((String) -> Unit)? = null
 
     /** Called with the grid size whenever it changes. */
     var onGridSize: ((cols: Int, rows: Int) -> Unit)? = null
@@ -139,6 +150,8 @@ class TerminalView(context: Context) : View(context) {
     private fun applyFrame(f: Frame) {
         val n = f.rows.toInt()
         if (f.full || lines.size != n) lines = Array(n) { emptyList() }
+        // A selection is held in screen cells; a scroll moves the text under it.
+        if (f.viewOffset != frame?.viewOffset) clearSelection()
         for (line in f.lines) {
             val r = line.row.toInt()
             if (r in lines.indices) lines[r] = line.spans
@@ -208,6 +221,7 @@ class TerminalView(context: Context) : View(context) {
 
     private fun send(bytes: ByteArray) {
         val s = session ?: return
+        clearSelection()
         // Typing returns to the live screen.
         if ((frame?.viewOffset ?: 0u) != 0u) {
             s.scrollTo(0u)
@@ -340,6 +354,11 @@ class TerminalView(context: Context) : View(context) {
 
     private val gestures = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onSingleTapUp(e: MotionEvent): Boolean {
+            // A tap outside the selection ends it, as in a text field.
+            if (selection != null) {
+                clearSelection()
+                return true
+            }
             showKeyboard()
             return true
         }
@@ -352,6 +371,18 @@ class TerminalView(context: Context) : View(context) {
         }
 
         override fun onLongPress(e: MotionEvent) {
+            val at = cellAt(e.x, e.y)
+            val word = wordAt(cellsOf(at.row), at.col)
+            if (word != null) {
+                // On a character: select its word; moving the finger before
+                // lifting it extends the selection (as in Android text fields).
+                performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                val first = Selection(Cell(at.row, word.first), Cell(at.row, word.last))
+                selection = first
+                drag = Drag.Extend(first)
+                invalidate()
+                return
+            }
             val listener = onLongPress ?: return
             performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
             listener(e.x, e.y)
@@ -359,6 +390,7 @@ class TerminalView(context: Context) : View(context) {
 
         override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
             val s = session ?: return false
+            clearSelection()
             scrollAccum -= dy
             val lines = (scrollAccum / cellH).toInt()
             if (lines == 0) return true
@@ -409,9 +441,190 @@ class TerminalView(context: Context) : View(context) {
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) handleAt(event.x, event.y)?.let { drag = it }
+        if (drag != null) {
+            // Moving a selection handle, or extending after a long press: the
+            // gesture detectors do not see it (no scroll, no tap).
+            dragSelection(event)
+            return true
+        }
         scale.onTouchEvent(event)
         if (!scale.isInProgress) gestures.onTouchEvent(event)
         return true
+    }
+
+    // ---------------------------------------------------------------- selection
+
+    /** Selected cells; null: none. */
+    private var selection: Selection? = null
+
+    /** What the finger is moving, while it is down. */
+    private sealed interface Drag {
+        /** Long press on a word, finger not lifted yet: [word] grows to the finger. */
+        data class Extend(val word: Selection) : Drag
+
+        /**
+         * A handle: [start] or the end, with the finger's offset from the
+         * middle of that handle's cell, so the handle does not jump under it.
+         */
+        data class Handle(val start: Boolean, val dx: Float, val dy: Float) : Drag
+    }
+
+    private var drag: Drag? = null
+    private var actionMode: ActionMode? = null
+    private val handleRadius = 11f * density.density
+    private val selectionPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    private fun cellsOf(row: Int): Array<String> = rowCells(lines.getOrNull(row).orEmpty(), cols)
+
+    private fun cellAt(x: Float, y: Float): Cell = Cell(
+        (y / cellH).toInt().coerceIn(0, max(0, rows - 1)),
+        (x / cellW).toInt().coerceIn(0, max(0, cols - 1)),
+    )
+
+    private fun dragSelection(event: MotionEvent) {
+        val d = drag ?: return
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> actionMode?.hide(HIDE_WHILE_DRAGGING_MS)
+            MotionEvent.ACTION_MOVE -> {
+                val s = selection ?: return
+                when (d) {
+                    is Drag.Extend -> {
+                        val at = snap(cellAt(event.x, event.y))
+                        selection = Selection(minOf(d.word.start, at), maxOf(d.word.end, at))
+                    }
+                    is Drag.Handle -> {
+                        val at = snap(cellAt(event.x - d.dx, event.y - d.dy))
+                        val (start, end) = if (d.start) at to s.end else s.start to at
+                        // Handles that cross swap roles, as in a text field.
+                        selection = if (start <= end) Selection(start, end) else Selection(end, start)
+                        if (start > end) drag = d.copy(start = !d.start)
+                    }
+                }
+                invalidate()
+                actionMode?.hide(HIDE_WHILE_DRAGGING_MS)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                drag = null
+                showSelectionMenu()
+            }
+        }
+    }
+
+    /** [at] moved onto the left half of a double-width character. */
+    private fun snap(at: Cell): Cell = Cell(at.row, ownerOf(cellsOf(at.row), at.col))
+
+    /** The handle under the finger, if any. */
+    private fun handleAt(x: Float, y: Float): Drag.Handle? {
+        val s = selection ?: return null
+        for (start in listOf(true, false)) {
+            val (hx, hy) = handleCenter(s, start)
+            if (hypot(x - hx, y - hy) <= handleRadius * 2) {
+                val cell = if (start) s.start else s.end
+                return Drag.Handle(start, x - (cell.col + 0.5f) * cellW, y - (cell.row + 0.5f) * cellH)
+            }
+        }
+        return null
+    }
+
+    /** Below its row; above it when there is no room below (the last rows). */
+    private fun handleBelow(cell: Cell): Boolean = (cell.row + 1) * cellH + handleRadius * 2 <= height
+
+    /**
+     * Middle of a handle's round part. Its point is at the selection's
+     * corner: bottom left of the start, bottom right of the end.
+     */
+    private fun handleCenter(s: Selection, start: Boolean): Pair<Float, Float> {
+        val cell = if (start) s.start else s.end
+        val below = handleBelow(cell)
+        val x = if (start) cell.col * cellW - handleRadius else (lastCellOf(cellsOf(cell.row), cell.col) + 1) * cellW + handleRadius
+        val y = if (below) (cell.row + 1) * cellH + handleRadius else cell.row * cellH - handleRadius
+        return x to y
+    }
+
+    private fun clearSelection() {
+        if (selection == null && actionMode == null) return
+        selection = null
+        drag = null
+        actionMode?.finish()
+        actionMode = null
+        invalidate()
+    }
+
+    /** Copy and Select all, floating over the selection. */
+    private fun showSelectionMenu() {
+        if (selection == null) return
+        actionMode?.let {
+            it.invalidateContentRect()
+            it.hide(0)
+            return
+        }
+        actionMode = startActionMode(object : ActionMode.Callback2() {
+            override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
+                menu.add(Menu.NONE, MENU_COPY, 0, android.R.string.copy)
+                menu.add(Menu.NONE, MENU_SELECT_ALL, 1, android.R.string.selectAll)
+                return true
+            }
+
+            override fun onPrepareActionMode(mode: ActionMode, menu: Menu): Boolean = false
+
+            override fun onActionItemClicked(mode: ActionMode, item: MenuItem): Boolean {
+                val s = selection ?: return false
+                when (item.itemId) {
+                    MENU_COPY -> {
+                        onCopy?.invoke(selectedText(s, cols, ::cellsOf))
+                        clearSelection()
+                    }
+                    MENU_SELECT_ALL -> {
+                        selection = Selection(Cell(0, 0), Cell(max(0, rows - 1), max(0, cols - 1)))
+                        mode.invalidateContentRect()
+                        invalidate()
+                    }
+                    else -> return false
+                }
+                return true
+            }
+
+            override fun onDestroyActionMode(mode: ActionMode) {
+                // Closed by the system (Back): the selection goes with it.
+                if (actionMode === mode) {
+                    actionMode = null
+                    clearSelection()
+                }
+            }
+
+            override fun onGetContentRect(mode: ActionMode, view: View, outRect: Rect) {
+                val s = selection ?: return
+                val oneRow = s.start.row == s.end.row
+                outRect.set(
+                    if (oneRow) (s.start.col * cellW).toInt() else 0,
+                    (s.start.row * cellH).toInt(),
+                    if (oneRow) ((lastCellOf(cellsOf(s.end.row), s.end.col) + 1) * cellW).toInt() else width,
+                    ((s.end.row + 1) * cellH).toInt(),
+                )
+            }
+        }, ActionMode.TYPE_FLOATING)
+    }
+
+    private fun drawSelection(canvas: Canvas) {
+        val s = selection ?: return
+        selectionPaint.color = theme.cursor
+        selectionPaint.alpha = 0x66
+        for (row in s.start.row..s.end.row) {
+            val from = if (row == s.start.row) s.start.col else 0
+            val to = if (row == s.end.row) lastCellOf(cellsOf(row), s.end.col) else cols - 1
+            canvas.drawRect(from * cellW, row * cellH, (to + 1) * cellW, (row + 1) * cellH, selectionPaint)
+        }
+        selectionPaint.alpha = 0xFF
+        for (start in listOf(true, false)) {
+            val cell = if (start) s.start else s.end
+            val (cx, cy) = handleCenter(s, start)
+            canvas.drawCircle(cx, cy, handleRadius, selectionPaint)
+            // The square quarter that turns the circle into a point at the corner.
+            val px = if (start) cx else cx - handleRadius
+            val py = if (handleBelow(cell)) cy - handleRadius else cy
+            canvas.drawRect(px, py, px + handleRadius, py + handleRadius, selectionPaint)
+        }
     }
 
     // ---------------------------------------------------------------- layout
@@ -444,6 +657,7 @@ class TerminalView(context: Context) : View(context) {
         val c = max(1, (w / cellW).toInt())
         val r = max(1, (h / cellH).toInt())
         if (c != cols || r != rows) {
+            clearSelection()
             cols = c
             rows = r
             session?.resize(c.toUInt(), r.toUInt())
@@ -460,6 +674,7 @@ class TerminalView(context: Context) : View(context) {
             for (span in spans) drawSpan(canvas, span, top)
         }
         drawCursor(canvas)
+        drawSelection(canvas)
         // Also while the program hides the cursor (as Claude Code does).
         frame?.let { drawPreedit(canvas, it.cursorCol.toInt() * cellW, it.cursorRow.toInt() * cellH) }
     }
@@ -541,5 +756,9 @@ class TerminalView(context: Context) : View(context) {
         const val KeyCharacterMapCombining = 0x80000000.toInt()
         /** Distinct wide characters kept per typeface before the cache starts over. */
         const val WIDTH_CACHE_MAX = 4096
+        const val MENU_COPY = 1
+        const val MENU_SELECT_ALL = 2
+        /** The longest a floating menu hides (the system's limit); it comes back on lift. */
+        const val HIDE_WHILE_DRAGGING_MS = 3_000L
     }
 }

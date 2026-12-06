@@ -182,6 +182,7 @@ SessionStream┘                 ├─ requests: id → waiting caller
 - Custom `InputConnection` for the soft keyboard; extra key row (A/あ, Esc, Ctrl, Alt, Tab, arrows, `|`, `~`, `/`). Input is direct by default (the field is password-like, so keyboards send each key at once); the A/あ toggle switches to IME input for Japanese, with the text being composed drawn at the cursor until committed.
 - Ctrl+Enter and Shift+Enter are sent as `CSI 13 ; <mod> u` (kitty keyboard protocol). The agent answers the protocol's query (`CSI ? u`, with the flags the program pushed) and primary device attributes on the program's input, so programs such as Claude Code turn the protocol on. Other keys keep their legacy encoding.
 - Double tap sends Right arrow, which accepts a shell's suggestion (fish).
+- Long press on a character selects its word (the run of non-blank cells, so paths and URLs stay whole); moving the finger before lifting it extends the selection, and two handles adjust its ends afterwards, as in an Android text field. A floating menu offers Copy and Select all; the copied clip is marked sensitive. A tap, typing or scrolling ends the selection. Long press where there is no character opens a Paste menu.
 - Hardware keyboard support.
 - Screens: host list, session list per host (with window and pane counts, activity state), terminal view with pane bar, settings.
 - Host entry fields: hostname, **SSH port (default 22)**, username, key, agent command path (default `comlink-agent`).
