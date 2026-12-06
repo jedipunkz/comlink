@@ -92,7 +92,10 @@ class Connections(
      */
     val generations: StateFlow<Map<String, Int>> = _generations
     private val _questions = MutableStateFlow<HostKeyQuestion?>(null)
+    /** The host key question shown now; others wait their turn. */
     val questions: StateFlow<HostKeyQuestion?> = _questions
+    /** One question at a time, so a second one cannot replace the first (#40). */
+    private val asking = Mutex()
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var pauseJob: Job? = null
@@ -209,13 +212,19 @@ class Connections(
     }
 
     /** Called by the library on a background thread; waits for the user. */
-    override fun trustNewHost(prompt: HostKeyPromptInfo): Boolean {
-        val question = HostKeyQuestion(prompt)
-        _questions.value = question
-        return try {
-            runBlocking { withTimeoutOrNull(QUESTION_TIMEOUT_MS) { question.answer.await() } } ?: false
-        } finally {
-            _questions.compareAndSet(question, null)
+    /**
+     * Called on a background thread. Waits until earlier questions are
+     * answered, then shows this one; the timeout starts when it is shown.
+     */
+    override fun trustNewHost(prompt: HostKeyPromptInfo): Boolean = runBlocking {
+        asking.withLock {
+            val question = HostKeyQuestion(prompt)
+            _questions.value = question
+            try {
+                withTimeoutOrNull(QUESTION_TIMEOUT_MS) { question.answer.await() } ?: false
+            } finally {
+                _questions.compareAndSet(question, null)
+            }
         }
     }
 
