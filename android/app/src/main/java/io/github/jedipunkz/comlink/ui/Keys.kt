@@ -18,6 +18,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
@@ -34,12 +35,12 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import io.github.jedipunkz.comlink.ComlinkApp
-import io.github.jedipunkz.comlink.conn.Connections
 import io.github.jedipunkz.comlink.data.ImportedKey
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -76,7 +77,7 @@ fun KeyScreen(app: ComlinkApp, onBack: () -> Unit, onAddKey: () -> Unit) {
             Modifier.padding(padding).verticalScroll(rememberScrollState()).padding(16.dp).fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("Device key", style = androidx.compose.material3.MaterialTheme.typography.titleMedium)
+            Text("Device key", style = MaterialTheme.typography.titleMedium)
             Text("Add this line to ~/.ssh/authorized_keys on each server. The private key never leaves this device; it is encrypted with a key held in Android Keystore.")
             publicKey?.let { SelectionContainer { Text(it, fontFamily = FontFamily.Monospace) } }
             error?.let { Text("Cannot read the key: $it") }
@@ -101,7 +102,7 @@ fun KeyScreen(app: ComlinkApp, onBack: () -> Unit, onAddKey: () -> Unit) {
             }
 
             HorizontalDivider()
-            Text("Imported keys", style = androidx.compose.material3.MaterialTheme.typography.titleMedium)
+            Text("Imported keys", style = MaterialTheme.typography.titleMedium)
             Text("Choose one per host in the host's settings.")
             imported.forEach { key ->
                 Text(key.name)
@@ -184,7 +185,7 @@ fun KeyAddScreen(app: ComlinkApp, onBack: () -> Unit, onImported: (String) -> Un
                 text, { text = it },
                 label = "-----BEGIN OPENSSH PRIVATE KEY-----",
                 minLines = 6,
-                textStyle = androidx.compose.ui.text.TextStyle(fontFamily = FontFamily.Monospace),
+                textStyle = TextStyle(fontFamily = FontFamily.Monospace),
                 modifier = Modifier.fillMaxWidth(),
             )
             CompactTextField(
@@ -211,25 +212,4 @@ fun KeyAddScreen(app: ComlinkApp, onBack: () -> Unit, onImported: (String) -> Un
             ) { Text("Import key") }
         }
     }
-}
-
-/** Asks whether to trust a host key seen for the first time. */
-@Composable
-fun HostKeyDialog(connections: Connections) {
-    val question by connections.questions.collectAsState()
-    val q = question ?: return
-    val p = q.prompt
-    AlertDialog(
-        onDismissRequest = { q.answer(false) },
-        title = { Text("Unknown host") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("This is the first connection to ${p.host}:${p.port}. Trust it only if the fingerprint matches the server's host key (on the server: ssh-keygen -lf /etc/ssh/ssh_host_*_key.pub).")
-                Text(p.algorithm)
-                Text(p.fingerprint, fontFamily = FontFamily.Monospace)
-            }
-        },
-        confirmButton = { TextButton(onClick = { q.answer(true) }) { Text("Trust") } },
-        dismissButton = { TextButton(onClick = { q.answer(false) }) { Text("Reject") } },
-    )
 }
