@@ -15,6 +15,8 @@ use russh::keys::agent::client::AgentClient;
 use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::{ChannelStream, client::Msg};
 
+use crate::wait::UserWait;
+
 pub const DEFAULT_PORT: u16 = 22;
 pub const DEFAULT_AGENT_COMMAND: &str = "comlink-agent bridge";
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -235,6 +237,7 @@ struct ClientHandler {
     port: u16,
     store: Arc<dyn HostKeyStore>,
     unknown: UnknownHostPolicy,
+    wait: UserWait,
 }
 
 impl client::Handler for ClientHandler {
@@ -274,9 +277,13 @@ impl client::Handler for ClientHandler {
                 };
                 let accepted = match ask {
                     None => false,
-                    Some(f) => tokio::task::spawn_blocking(move || f(&prompt))
-                        .await
-                        .unwrap_or(false),
+                    Some(f) => {
+                        // Not counted against the connect timeout (#66).
+                        let _asking = self.wait.begin();
+                        tokio::task::spawn_blocking(move || f(&prompt))
+                            .await
+                            .unwrap_or(false)
+                    }
                 };
                 if !accepted {
                     return Err(SshError::HostKeyUnknown {
@@ -299,8 +306,10 @@ struct SessionKeep(#[allow(dead_code)] Handle<ClientHandler>);
 
 /// Connect, authenticate and start the agent command. Returns the channel
 /// stream and an object that must be kept alive while the stream is in use.
+/// Time spent on a host key question is recorded in `wait`.
 pub async fn open(
     cfg: &SshConfig,
+    wait: &UserWait,
 ) -> Result<(ChannelStream<Msg>, Arc<dyn Any + Send + Sync>), SshError> {
     let tcp = tokio::time::timeout(
         TCP_CONNECT_TIMEOUT,
@@ -329,6 +338,7 @@ pub async fn open(
         port: cfg.port,
         store: Arc::clone(&cfg.host_keys),
         unknown: cfg.unknown_host.clone(),
+        wait: wait.clone(),
     };
     let mut handle = client::connect_stream(config, tcp, handler).await?;
 
@@ -591,6 +601,7 @@ mod tests {
                 port: cfg.port,
                 store: Arc::clone(&cfg.host_keys),
                 unknown: UnknownHostPolicy::Reject,
+                wait: UserWait::default(),
             };
             let config = Arc::new(client::Config {
                 preferred: preferred_algorithms(),

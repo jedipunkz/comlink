@@ -16,6 +16,7 @@ mod input;
 pub mod session;
 pub mod ssh;
 mod terminal;
+pub mod wait;
 
 pub use backoff::Backoff;
 pub use connection::{AgentInfo, ConnReceiver, ConnSender, Connection, Endpoint, Error};

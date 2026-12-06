@@ -11,6 +11,7 @@
 //! All sessions of a host share one SSH connection, one keepalive and one
 //! reconnect loop, instead of one of each per session.
 
+use crate::wait::{UserWait, timeout_excluding};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -669,7 +670,11 @@ impl HostTask {
         let endpoint = self.cfg.endpoint.clone();
         let name = self.cfg.client_name.clone();
         tokio::spawn(async move {
-            let r = match timeout(CONNECT_TIMEOUT, Connection::connect(&endpoint, &name)).await {
+            // A host key question may take longer than the network steps
+            // are allowed to (#66).
+            let wait = UserWait::default();
+            let connect = Connection::connect_with(&endpoint, &name, &wait);
+            let r = match timeout_excluding(CONNECT_TIMEOUT, &wait, connect).await {
                 Ok(r) => r,
                 Err(_) => Err(Error::Timeout),
             };
