@@ -74,6 +74,15 @@ pub trait HostListener: Send + Sync {
     fn on_status(&self, status: HostStatus);
 }
 
+/// The program running in the foreground of a pane.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PaneCommandInfo {
+    pub pane_id: String,
+    /// Program name without path; `None` if the pane has exited or the
+    /// server does not tell.
+    pub command: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SessionSummary {
     pub id: String,
@@ -336,6 +345,23 @@ impl ComlinkHost {
         let session =
             on_runtime(async move { client.rename_session(&session_id, name).await }).await?;
         Ok(session.into())
+    }
+
+    /// The foreground program of each pane of a session. Fails with an
+    /// "unsupported" error on agents that predate it.
+    pub async fn pane_commands(
+        &self,
+        session_id: String,
+    ) -> Result<Vec<PaneCommandInfo>, ComlinkError> {
+        let client = self.client.clone();
+        let panes = on_runtime(async move { client.pane_commands(&session_id).await }).await?;
+        Ok(panes
+            .into_iter()
+            .map(|p| PaneCommandInfo {
+                pane_id: p.pane_id,
+                command: p.command,
+            })
+            .collect())
     }
 
     /// Terminate a session's processes. Returns once it has exited.

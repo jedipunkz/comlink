@@ -194,3 +194,44 @@ async fn terminal_queries_are_answered_on_the_programs_input() {
     p.input(b"printf '\\033[c'\n".to_vec());
     wait_for(&mut rx, |_, t| t.contains("62;22c")).await;
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn pane_commands_name_the_foreground_program() {
+    let (host, _dir) = start_agent(8).await;
+    let s = host.create_session(None, 80, 24, sh()).await.unwrap();
+    let pane = s.panes[0].id.clone();
+    let panes = host.pane_commands(&s.id).await.unwrap();
+    assert_eq!(panes.len(), 1);
+    assert_eq!(panes[0].pane_id, pane);
+    assert_eq!(panes[0].command.as_deref(), Some("sh"));
+
+    // The shell replaces itself with another program.
+    let (stream, _rx) = host.attach_pane(&s.id, Some(pane.clone()), 80, 24, TerminalMode::Raw);
+    stream.input(b"exec sleep 30\n".to_vec());
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let panes = host.pane_commands(&s.id).await.unwrap();
+        if panes[0].command.as_deref() == Some("sleep") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "still {:?}",
+            panes[0].command
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let err = host.pane_commands("999").await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::Agent {
+                code: ErrorCode::SessionNotFound,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}

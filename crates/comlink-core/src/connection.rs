@@ -269,7 +269,10 @@ impl Connection {
         tx.send(&ClientMsg::Hello {
             protocol_version: PROTOCOL_VERSION,
             client_name: client_name.to_string(),
-            features: vec![comlink_proto::FEATURE_RENAME_SESSION.into()],
+            features: vec![
+                comlink_proto::FEATURE_RENAME_SESSION.into(),
+                comlink_proto::FEATURE_PANE_COMMANDS.into(),
+            ],
         })
         .await
         .map_err(closed)?;

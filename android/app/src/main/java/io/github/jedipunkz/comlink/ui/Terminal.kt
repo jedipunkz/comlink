@@ -66,6 +66,7 @@ import io.github.jedipunkz.comlink.ComlinkApp
 import io.github.jedipunkz.comlink.conn.LinkState
 import io.github.jedipunkz.comlink.terminal.Key
 import io.github.jedipunkz.comlink.terminal.TerminalView
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import uniffi.comlink_ffi.ComlinkHost
 import uniffi.comlink_ffi.SessionListener
@@ -157,6 +158,24 @@ fun TerminalScreen(
         if (link is LinkState.Connected) refresh()
     }
 
+    // Program running in each pane, for the tab labels (DESIGN.md §4.4).
+    // Empty when the agent is too old to tell; the tabs then show numbers.
+    var commands by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    LaunchedEffect(conn, link is LinkState.Connected) {
+        val client = conn?.ffi ?: return@LaunchedEffect
+        if (link !is LinkState.Connected) return@LaunchedEffect
+        while (true) {
+            commands = try {
+                client.paneCommands(sessionId)
+                    .mapNotNull { p -> p.command?.let { p.paneId to it } }
+                    .toMap()
+            } catch (e: Exception) {
+                emptyMap()
+            }
+            delay(COMMAND_POLL_MS)
+        }
+    }
+
     DisposableEffect(conn, paneId) {
         status = "Attaching…"
         ended = false
@@ -231,6 +250,7 @@ fun TerminalScreen(
                                 PaneBar(
                                     s,
                                     shown,
+                                    commands,
                                     Modifier.weight(1f, fill = false).padding(start = 8.dp),
                                     onClose = ::closePane,
                                 ) { pane ->
@@ -331,26 +351,30 @@ private fun BlackChrome(content: @Composable () -> Unit) {
     MaterialExpressiveTheme(colorScheme = colors, motionScheme = MotionScheme.expressive(), content = content)
 }
 
+/** How often the tab labels ask the agent which program each pane runs. */
+private const val COMMAND_POLL_MS = 2_000L
+
 /**
  * The session's panes, grouped by window; one is shown at a time
- * (DESIGN.md §4.4). Labels: window name or number, then pane number.
- * Shown in the app bar, right of the session name.
+ * (DESIGN.md §4.4). Labels: the program running in the pane, else window
+ * name or number, then pane number. Shown in the app bar, right of the
+ * session name, also when the session has a single pane.
  */
 @Composable
 private fun PaneBar(
     session: SessionSummary,
     shown: String?,
+    commands: Map<String, String>,
     modifier: Modifier = Modifier,
     onClose: (String) -> Unit,
     onSelect: (String) -> Unit,
 ) {
-    val many = session.windows.size > 1 || session.windows.any { it.panes.size > 1 }
-    if (!many) return
     Row(modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
         session.windows.forEachIndexed { w, window ->
             val windowLabel = window.name ?: "${w + 1}"
             window.panes.forEachIndexed { p, pane ->
-                val label = if (window.panes.size > 1) "$windowLabel.${p + 1}" else windowLabel
+                val number = if (window.panes.size > 1) "$windowLabel.${p + 1}" else windowLabel
+                val label = commands[pane.id] ?: number
                 PaneTab(
                     label = if (pane.exited) "$label ✕" else label,
                     closeLabel = "Close $label",

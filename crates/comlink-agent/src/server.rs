@@ -6,8 +6,8 @@ use std::sync::Arc;
 use bytes::{Bytes, BytesMut};
 use comlink_proto::frame::{MAX_FRAME, encode_frame, read_frame};
 use comlink_proto::{
-    ChannelId, ClientMsg, ErrorBody, ErrorCode, FEATURE_RENAME_SESSION, Limits, PROTOCOL_VERSION,
-    Reply, Request, RequestId, ServerMsg, decode, normalize_name,
+    ChannelId, ClientMsg, ErrorBody, ErrorCode, FEATURE_PANE_COMMANDS, FEATURE_RENAME_SESSION,
+    Limits, PROTOCOL_VERSION, Reply, Request, RequestId, ServerMsg, decode, normalize_name,
 };
 use nix::unistd::Uid;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
@@ -30,7 +30,7 @@ const OUT_QUEUE: usize = 1024;
 const IO_BUF: usize = 64 * 1024;
 /// Optional message families this agent implements (none yet; M5 adds
 /// "activity").
-const FEATURES: &[&str] = &[FEATURE_RENAME_SESSION];
+const FEATURES: &[&str] = &[FEATURE_RENAME_SESSION, FEATURE_PANE_COMMANDS];
 
 pub fn limits() -> Limits {
     Limits {
@@ -371,6 +371,12 @@ impl Connection {
                     },
                 }
             }
+            Request::PaneCommands { session_id } => self
+                .manager
+                .pane_commands(&session_id)
+                .await
+                .map(|panes| Reply::PaneCommands { panes })
+                .map_err(manager_err),
             Request::SelectPane { pane_id } => self
                 .manager
                 .select_pane(&pane_id)

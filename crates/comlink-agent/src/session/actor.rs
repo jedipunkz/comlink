@@ -22,7 +22,9 @@ use tokio::time::{Instant, sleep_until};
 
 use super::core::{PaneCore, Resume};
 use super::now_secs;
-use super::pty::{InputError, InputSender, PtyBackend, PtyEvent, in_session, process_cwd};
+use super::pty::{
+    InputError, InputSender, PtyBackend, PtyEvent, in_session, process_cwd, process_name,
+};
 use crate::state::SavedPane;
 use crate::term::ResumeRequest;
 
@@ -83,6 +85,10 @@ enum Cmd {
     },
     Info {
         reply: oneshot::Sender<PaneStatus>,
+    },
+    /// Name of the foreground program; `None` once exited.
+    Command {
+        reply: oneshot::Sender<Option<String>>,
     },
     /// State to save; `None` if nothing changed since the last save and
     /// `force` is false.
@@ -200,6 +206,11 @@ impl PaneHandle {
 
     pub async fn info(&self) -> Result<PaneStatus, Gone> {
         self.call(|reply| Cmd::Info { reply }).await
+    }
+
+    /// Name of the program in the pane's foreground (DESIGN.md §4.4).
+    pub async fn command(&self) -> Result<Option<String>, Gone> {
+        self.call(|reply| Cmd::Command { reply }).await
     }
 
     /// The pane's state for saving (DESIGN.md §5.6.2), or `None` if it has
@@ -371,6 +382,17 @@ impl Actor {
             Cmd::Kill { reply } => self.start_kill(reply),
             Cmd::Info { reply } => {
                 let _ = reply.send(self.info());
+            }
+            Cmd::Command { reply } => {
+                let name = if self.exited.is_some() {
+                    None
+                } else {
+                    self.pty
+                        .foreground_pid()
+                        .or(self.meta.pid)
+                        .and_then(process_name)
+                };
+                let _ = reply.send(name);
             }
             Cmd::Save { force, reply } => {
                 let saved = (force || self.dirty).then(|| self.saved());

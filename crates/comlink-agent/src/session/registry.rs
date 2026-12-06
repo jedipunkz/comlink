@@ -13,8 +13,8 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use comlink_proto::{
-    ExitInfo, Layout, PaneId, PaneInfo, SessionId, SessionInfo, SplitDirection, WindowId,
-    WindowInfo,
+    ExitInfo, Layout, PaneCommand, PaneId, PaneInfo, SessionId, SessionInfo, SplitDirection,
+    WindowId, WindowInfo,
 };
 use tokio::sync::mpsc;
 
@@ -594,6 +594,29 @@ impl SessionManager {
             (Skeleton::of(s), Self::panes_of(&inner, s))
         };
         Some(skeleton.info(panes).await)
+    }
+
+    /// The foreground program of each pane of a session, in window order.
+    pub async fn pane_commands(&self, id: &str) -> Result<Vec<PaneCommand>, ManagerError> {
+        let panes = {
+            let inner = self.lock();
+            let s = inner
+                .sessions
+                .get(id)
+                .ok_or_else(|| ManagerError::SessionNotFound(id.to_string()))?;
+            Self::panes_of(&inner, s)
+        };
+        let mut out = Vec::with_capacity(panes.len());
+        for (_, h) in panes {
+            let Ok(command) = h.command().await else {
+                continue;
+            };
+            out.push(PaneCommand {
+                pane_id: h.id().clone(),
+                command,
+            });
+        }
+        Ok(out)
     }
 
     pub async fn list(&self) -> Vec<SessionInfo> {

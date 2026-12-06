@@ -33,6 +33,13 @@ pub fn clamp_size(cols: u16, rows: u16) -> (u16, u16) {
 /// older agents cannot decode it.
 pub const FEATURE_RENAME_SESSION: &str = "rename_session";
 
+/// Feature for [`Request::PaneCommands`]. A client sends that request only
+/// to agents that enabled the feature; older agents cannot decode it.
+pub const FEATURE_PANE_COMMANDS: &str = "pane_commands";
+
+/// Longest program name the agent reports in [`PaneCommand`], in characters.
+pub const MAX_COMMAND_CHARS: usize = 32;
+
 /// Longest session name the agent keeps, in characters.
 pub const MAX_NAME_CHARS: usize = 64;
 
@@ -164,6 +171,10 @@ pub enum Request {
         session_id: SessionId,
         name: Option<String>,
     },
+    /// The program running in the foreground of each pane of a session.
+    /// Only if [`FEATURE_PANE_COMMANDS`] is enabled on the connection.
+    /// → [`Reply::PaneCommands`]
+    PaneCommands { session_id: SessionId },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,6 +203,20 @@ pub enum Reply {
     SessionRenamed {
         session: SessionInfo,
     },
+    PaneCommands {
+        panes: Vec<PaneCommand>,
+    },
+}
+
+/// The foreground program of a pane, as reported by
+/// [`Reply::PaneCommands`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneCommand {
+    pub pane_id: PaneId,
+    /// Program name (no path, no arguments; control characters removed, at
+    /// most [`MAX_COMMAND_CHARS`] characters). `None` if the pane has
+    /// exited or the platform does not tell.
+    pub command: Option<String>,
 }
 
 /// Messages sent from the agent to a client.
