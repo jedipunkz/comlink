@@ -3,14 +3,18 @@ package io.github.jedipunkz.comlink.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.os.Build
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -25,8 +29,6 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
@@ -38,6 +40,7 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.ToggleButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -54,6 +57,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -347,19 +351,55 @@ private fun PaneBar(
             val windowLabel = window.name ?: "${w + 1}"
             window.panes.forEachIndexed { p, pane ->
                 val label = if (window.panes.size > 1) "$windowLabel.${p + 1}" else windowLabel
-                FilterChip(
+                PaneTab(
+                    label = if (pane.exited) "$label ✕" else label,
+                    closeLabel = "Close $label",
                     selected = pane.id == shown,
-                    onClick = { onSelect(pane.id) },
-                    label = { Text(if (pane.exited) "$label ✕" else label) },
-                    trailingIcon = {
-                        Icon(
-                            Icons.Filled.Close,
-                            "Close $label",
-                            Modifier.size(FilterChipDefaults.IconSize).clickable { onClose(pane.id) },
-                        )
-                    },
-                    modifier = Modifier.padding(horizontal = 2.dp),
+                    onSelect = { onSelect(pane.id) },
+                    onClose = { onClose(pane.id) },
                 )
+            }
+        }
+    }
+}
+
+/**
+ * One pane tab: the name selects the pane, the close icon kills it. The two
+ * are side by side, not nested: a close icon inside a clickable chip gets a
+ * 48 dp touch area that covers a short name, so tapping the name closed it.
+ */
+@Composable
+private fun PaneTab(
+    label: String,
+    closeLabel: String,
+    selected: Boolean,
+    onSelect: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        shape = MaterialTheme.shapes.small,
+        color = if (selected) colors.secondaryContainer else Color.Transparent,
+        contentColor = if (selected) colors.onSecondaryContainer else colors.onSurfaceVariant,
+        border = if (selected) null else BorderStroke(1.dp, colors.outline),
+        modifier = Modifier.padding(horizontal = 2.dp).height(32.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                Modifier.fillMaxHeight()
+                    .selectable(selected = selected, role = Role.Tab, onClick = onSelect)
+                    .padding(start = 12.dp, end = 4.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+            }
+            Box(
+                Modifier.fillMaxHeight()
+                    .clickable(role = Role.Button, onClick = onClose)
+                    .padding(start = 4.dp, end = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(Icons.Filled.Close, closeLabel, Modifier.size(18.dp))
             }
         }
     }
