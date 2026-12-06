@@ -80,38 +80,53 @@ private fun ComlinkTheme(content: @Composable () -> Unit) {
     MaterialExpressiveTheme(colorScheme = colors, motionScheme = MotionScheme.expressive(), content = content)
 }
 
-/** Navigation result: ID of a key imported on "key/add". */
+/** Navigation result: ID of a key imported on [Routes.KEY_ADD]. */
 private const val ADDED_KEY_ID = "addedKeyId"
+
+/** Navigation routes: patterns for the [NavHost], and builders of concrete routes. */
+private object Routes {
+    const val HOSTS = "hosts"
+    const val SETTINGS = "settings"
+    const val EDIT = "edit?hostId={hostId}"
+    const val KEY = "key"
+    const val KEY_ADD = "key/add"
+    const val SESSIONS = "sessions/{hostId}"
+    const val TERMINAL = "terminal/{hostId}/{sessionId}"
+
+    fun edit(hostId: String?) = if (hostId == null) "edit" else "edit?hostId=$hostId"
+    fun sessions(hostId: String) = "sessions/$hostId"
+    fun terminal(hostId: String, sessionId: String) = "terminal/$hostId/$sessionId"
+}
 
 @Composable
 private fun App(app: ComlinkApp) {
     val nav = rememberNavController()
     val hostArg = navArgument("hostId") { type = NavType.StringType }
-    NavHost(navController = nav, startDestination = "hosts") {
-        composable("hosts") {
+    NavHost(navController = nav, startDestination = Routes.HOSTS) {
+        composable(Routes.HOSTS) {
             HostListScreen(
                 app = app,
-                onOpen = { nav.navigate("sessions/$it") },
-                onEdit = { id -> nav.navigate(if (id == null) "edit" else "edit?hostId=$id") },
-                onDeviceKey = { nav.navigate("key") },
-                onSettings = { nav.navigate("settings") },
+                onOpen = { nav.navigate(Routes.sessions(it)) },
+                onEdit = { id -> nav.navigate(Routes.edit(id)) },
+                onDeviceKey = { nav.navigate(Routes.KEY) },
+                onSettings = { nav.navigate(Routes.SETTINGS) },
             )
         }
-        composable("settings") { TerminalSettingsScreen(app, onBack = { nav.popBackStack() }) }
+        composable(Routes.SETTINGS) { TerminalSettingsScreen(app, onBack = { nav.popBackStack() }) }
         composable(
-            "edit?hostId={hostId}",
+            Routes.EDIT,
             arguments = listOf(navArgument("hostId") { type = NavType.StringType; nullable = true }),
         ) { entry ->
             HostEditScreen(
                 app = app,
                 hostId = entry.arguments?.getString("hostId"),
                 onDone = { nav.popBackStack() },
-                onAddKey = { nav.navigate("key/add") },
+                onAddKey = { nav.navigate(Routes.KEY_ADD) },
                 addedKeyId = entry.savedStateHandle.getStateFlow<String?>(ADDED_KEY_ID, null),
             )
         }
-        composable("key") { KeyScreen(app, onBack = { nav.popBackStack() }, onAddKey = { nav.navigate("key/add") }) }
-        composable("key/add") {
+        composable(Routes.KEY) { KeyScreen(app, onBack = { nav.popBackStack() }, onAddKey = { nav.navigate(Routes.KEY_ADD) }) }
+        composable(Routes.KEY_ADD) {
             KeyAddScreen(
                 app = app,
                 onBack = { nav.popBackStack() },
@@ -122,17 +137,17 @@ private fun App(app: ComlinkApp) {
                 },
             )
         }
-        composable("sessions/{hostId}", arguments = listOf(hostArg)) { entry ->
+        composable(Routes.SESSIONS, arguments = listOf(hostArg)) { entry ->
             val hostId = entry.arguments?.getString("hostId").orEmpty()
             SessionsScreen(
                 app = app,
                 hostId = hostId,
-                onOpen = { nav.navigate("terminal/$hostId/$it") },
+                onOpen = { nav.navigate(Routes.terminal(hostId, it)) },
                 onBack = { nav.popBackStack() },
             )
         }
         composable(
-            "terminal/{hostId}/{sessionId}",
+            Routes.TERMINAL,
             arguments = listOf(hostArg, navArgument("sessionId") { type = NavType.StringType }),
         ) { entry ->
             TerminalScreen(
@@ -140,7 +155,7 @@ private fun App(app: ComlinkApp) {
                 hostId = entry.arguments?.getString("hostId").orEmpty(),
                 sessionId = entry.arguments?.getString("sessionId").orEmpty(),
                 onBack = { nav.popBackStack() },
-                onSettings = { nav.navigate("settings") },
+                onSettings = { nav.navigate(Routes.SETTINGS) },
             )
         }
     }
