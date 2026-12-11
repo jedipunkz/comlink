@@ -7,7 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 comlink-proto = { version = "0.1.0", path = "../comlink-proto", features = ["io"] }
-russh = { version = "0.65.4", default-features = false, features = ["ring", "flate2", "rsa"] }
+russh = { version = "0.66.1", default-features = false, features = ["ring", "flate2", "rsa"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["net", "time", "sync", "macros", "rt", "io-util", "process"] }
 vt100 = "0.18.1"
