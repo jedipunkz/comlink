@@ -82,7 +82,7 @@ flowchart LR
 
 ## 🖥️ Server setup
 
-Requirements: a Unix host with an SSH server, and Rust 1.88+ to build the agent.
+Requirements: a Unix host with an SSH server, and Rust 1.89+ to build the agent.
 
 1. Build `comlink-agent` and copy it to `~/.bin` (another directory: `make install PREFIX=$HOME/.local/bin`):
 

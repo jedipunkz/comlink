@@ -327,12 +327,10 @@ pub async fn open(
     })?;
     let _ = tcp.set_nodelay(true);
 
-    let config = Arc::new(client::Config {
-        keepalive_interval: Some(KEEPALIVE_INTERVAL),
-        keepalive_max: KEEPALIVE_MAX,
-        preferred: preferred_algorithms(),
-        ..Default::default()
-    });
+    let mut config = client::Config::default();
+    config.keepalive_interval = Some(KEEPALIVE_INTERVAL);
+    config.keepalive_max = KEEPALIVE_MAX;
+    config.preferred = preferred_algorithms();
     let handler = ClientHandler {
         host: cfg.host.clone(),
         port: cfg.port,
@@ -340,7 +338,7 @@ pub async fn open(
         unknown: cfg.unknown_host.clone(),
         wait: wait.clone(),
     };
-    let mut handle = client::connect_stream(config, tcp, handler).await?;
+    let mut handle = client::connect_stream(Arc::new(config), tcp, handler).await?;
 
     authenticate(&mut handle, cfg).await?;
 
@@ -574,14 +572,13 @@ mod tests {
 
         async fn login(pam: bool, password: &str) -> Result<(), SshError> {
             let (client_io, server_io) = tokio::io::duplex(1 << 16);
-            let config = Arc::new(server::Config {
-                methods: (&[MethodKind::Password, MethodKind::KeyboardInteractive][..]).into(),
-                auth_rejection_time: Duration::from_millis(1),
-                keys: vec![PrivateKey::from(
-                    russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[7; 32]),
-                )],
-                ..Default::default()
-            });
+            let mut config = server::Config::default();
+            config.methods = (&[MethodKind::Password, MethodKind::KeyboardInteractive][..]).into();
+            config.auth_rejection_time = Duration::from_millis(1);
+            config.keys = vec![PrivateKey::from(
+                russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[7; 32]),
+            )];
+            let config = Arc::new(config);
             tokio::spawn(async move {
                 if let Ok(session) = server::run_stream(config, server_io, Server { pam }).await {
                     let _ = session.await;
@@ -603,11 +600,9 @@ mod tests {
                 unknown: UnknownHostPolicy::Reject,
                 wait: UserWait::default(),
             };
-            let config = Arc::new(client::Config {
-                preferred: preferred_algorithms(),
-                ..Default::default()
-            });
-            let mut handle = client::connect_stream(config, client_io, handler).await?;
+            let mut config = client::Config::default();
+            config.preferred = preferred_algorithms();
+            let mut handle = client::connect_stream(Arc::new(config), client_io, handler).await?;
             authenticate(&mut handle, &cfg).await
         }
 
@@ -665,6 +660,21 @@ mod tests {
         let (_d, s) = store_with(&format!("[h]:2222 {ED25519_A}\n"));
         assert_eq!(
             s.check("h", 2222, &key(ECDSA)).unwrap(),
+            HostKeyStatus::Changed
+        );
+    }
+
+    #[test]
+    fn hashed_entries_are_understood() {
+        // As written by `ssh-keygen -H` for [h]:2222.
+        let host = "|1|AAECAwQFBgcICQoLDA0ODxAREhM=|Avm5UpIGgve3xVXVINJ50c+pB5g=";
+        let (_d, s) = store_with(&format!("{host} {ED25519_A}\n"));
+        assert_eq!(
+            s.check("h", 2222, &key(ED25519_A)).unwrap(),
+            HostKeyStatus::Known
+        );
+        assert_eq!(
+            s.check("h", 2222, &key(ED25519_B)).unwrap(),
             HostKeyStatus::Changed
         );
     }

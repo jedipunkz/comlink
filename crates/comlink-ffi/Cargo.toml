@@ -21,7 +21,7 @@ bindgen = ["uniffi/cli"]
 [dependencies]
 comlink-core = { version = "0.1.0", path = "../comlink-core" }
 ring = "0.17.14"
-russh = { version = "0.65.4", default-features = false, features = ["ring", "flate2", "rsa"] }
+russh = { version = "0.67.1", default-features = false, features = ["ring", "flate2", "key-ecdsa", "key-encryption", "key-rsa"] }
 thiserror = "2.0.24"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "sync", "time"] }
 uniffi = "0.33.0"

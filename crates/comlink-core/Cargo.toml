@@ -7,7 +7,21 @@ rust-version.workspace = true
 
 [dependencies]
 comlink-proto = { version = "0.1.0", path = "../comlink-proto", features = ["io"] }
-russh = { version = "0.65.4", default-features = false, features = ["ring", "flate2", "rsa"] }
+# Algorithms are opt-in without the default features. hash-sha1 is for hashed
+# known_hosts entries: SHA-1 signatures and MACs are not offered.
+russh = { version = "0.67.1", default-features = false, features = [
+    "ring",
+    "flate2",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "hash-sha1",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "key-ecdsa",
+    "key-encryption",
+    "key-rsa",
+] }
 thiserror = "2.0.24"
 tokio = { version = "1.55.0", features = ["net", "time", "sync", "macros", "rt", "io-util", "process"] }
 vt100 = "0.18.1"
